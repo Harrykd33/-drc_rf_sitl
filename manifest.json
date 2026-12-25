@@ -1,0 +1,13 @@
+{
+    "schema":  1,
+    "latest":  "4.7.0",
+    "repo_url":  "https://github.com/Harrykd33/drc-rf-sitl",
+    "versions":  [
+                     {
+                         "version":  "4.7.0",
+                         "file":  "drc_rf_sitl-4.7.0.exe",
+                         "url":  "https://\u003cYOUR-R2-DOMAIN\u003e/firmware/drc_rf_sitl-4.7.0.exe",
+                         "sha256":  "d87b68fbaa43d4cdc4864ab5483a097f93453b93403fbad46cd29729b428f905"
+                     }
+                 ]
+}
