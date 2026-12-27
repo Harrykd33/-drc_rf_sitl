@@ -1,15 +1,25 @@
 name: RF 4.6 port checks
 on:
-  push:
-    paths: ['.github/workflows/test-rf46.yml']
+  workflow_call:
+    inputs:
+      revision:
+        type: string
+        required: true
+      digest:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build:
     env:
-      RF_VERSION: 4.6.0
-      RF_COMMIT: 118e9120260bb33f46df4f92052fb0e9fd4e9ebc
+      RF_VERSION: ${{ inputs.version || '4.6.0' }}
+      RF_COMMIT: ${{ inputs.revision || '118e9120260bb33f46df4f92052fb0e9fd4e9ebc' }}
+      RF_SHA256: ${{ inputs.digest || 'd4762d346fb658100912748dba88d80a585e19219494f7f71b04e119f0bf85a1' }}
     strategy:
       fail-fast: false
       matrix:
@@ -30,10 +40,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          [[ "$RF_COMMIT" =~ ^[a-f0-9]{40}$ && "$RF_SHA256" =~ ^[a-f0-9]{64}$ ]]
           for rev in "$RF_COMMIT" 60dc516a0595ec358701da5153336e2e6d0e1fc6; do
             curl -fsSL --retry 3 "https://codeload.github.com/rotorflight/rotorflight-firmware/tar.gz/$rev" -o "$rev.tgz"
             case "$rev" in
-              118e*) sum=d4762d346fb658100912748dba88d80a585e19219494f7f71b04e119f0bf85a1 ;;
+              "$RF_COMMIT") sum="$RF_SHA256" ;;
               *) sum=2581a61193b5342224ac13eb140279066c8d464e237ae4a7f76de68c7d06ca00 ;;
             esac
             echo "$sum  $rev.tgz" | sha256sum -c -
@@ -121,15 +132,15 @@ jobs:
         if: runner.os == 'Windows'
         shell: msys2 {0}
         run: |
-          set -e
+          set -euo pipefail
           cmake -S drc-rf-sitl -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DRF_COMMIT="$RF_COMMIT" -DRF_SOURCE_DIR="$PWD/$RF_COMMIT"
-          cmake --build build --parallel 3 -- -k 0 2>&1 | tee build.log; test -f build/drc_rf_sitl || test -f build/drc_rf_sitl.exe
+          cmake --build build --parallel 3
           ./build/drc_rf_sitl.exe && exit 1 || test $? = 2
       - name: Build Unix host
         if: runner.os != 'Windows'
         run: |
           cmake -S drc-rf-sitl -B build -DCMAKE_BUILD_TYPE=Release -DRF_COMMIT="$RF_COMMIT" -DRF_SOURCE_DIR="$PWD/$RF_COMMIT"
-          cmake --build build --parallel 3 -- -k 2>&1 | tee build.log; test -f build/drc_rf_sitl || test -f build/drc_rf_sitl.exe
+          cmake --build build --parallel 3
       - name: Test native IPC, 100 ticks, CLI version and shutdown
         shell: python
         run: |
