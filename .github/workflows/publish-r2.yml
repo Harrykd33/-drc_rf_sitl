@@ -1,4 +1,4 @@
-name: Publish Unix SITL to R2
+name: Publish SITL to R2
 on:
   workflow_dispatch:
   release:
@@ -29,7 +29,18 @@ jobs:
             [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
             version=${GITHUB_REF_NAME#v}
             commit=$GITHUB_SHA
-            gh release download "$GITHUB_REF_NAME" -p 'drc_rf_sitl-*.tar.gz'
+            gh release download "$GITHUB_REF_NAME" -p 'drc_rf_sitl-*.tar.gz' -p 'drc_rf_sitl-windows-x64.zip'
+            python3 - <<'PY'
+          import os, zipfile
+          from pathlib import Path
+          with zipfile.ZipFile('drc_rf_sitl-windows-x64.zip') as archive:
+              def member(name):
+                  item, = [i for i in archive.infolist() if Path(i.filename).name == name]
+                  return archive.read(item)
+              assert member('BUILD_COMMIT.txt').decode().strip() == os.environ['GITHUB_SHA']
+              Path('windows-x64').write_bytes(member('drc_rf_sitl.exe'))
+          PY
+            file windows-x64 | grep -E 'PE32\+ executable.*x86-64'
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
           for target in linux-x64 macos-arm64; do
@@ -45,7 +56,7 @@ jobs:
           6664495907e2b59a4805fdaaec86362ee0db895796c89f4e2a0bf2d45256c189  macos-arm64
           EOF
           fi
-      - name: Upload and verify both hosts before updating manifest
+      - name: Upload and verify all release hosts before updating manifest
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -66,13 +77,18 @@ jobs:
           m = json.loads(Path('before.json').read_bytes())
           assert m['schema']==1 and m['versions']
           def parts(v): return tuple(map(int,v.split('.')))
-          for target in ('linux-x64','macos-arm64'):
-              catalog = m.setdefault('platforms',{}).setdefault(target,{})
+          targets = ['linux-x64','macos-arm64']
+          if os.environ['GITHUB_EVENT_NAME'] == 'release':
+              targets.append('windows-x64')
+          for target in targets:
+              windows = target == 'windows-x64'
+              catalog = m if windows else m.setdefault('platforms',{}).setdefault(target,{})
               assert parts(catalog.get('latest','0')) <= parts(version)
               data = Path(target).read_bytes()
               digest = hashlib.sha256(data).hexdigest()
-              path = f'firmware/{target}/{digest}/drc_rf_sitl'
-              entry = dict(version=version,file='drc_rf_sitl',url=base+path,sha256=digest)
+              filename = f'drc_rf_sitl_{version}.exe' if windows else 'drc_rf_sitl'
+              path = f'firmware/{filename}' if windows else f'firmware/{target}/{digest}/{filename}'
+              entry = dict(version=version,file=filename,url=base+path,sha256=digest)
               old = catalog.get('versions',[])
               assert all(e['version']!=version or e['sha256']==digest for e in old)
               api('put',path,'--body',target,'--content-type','application/octet-stream')
