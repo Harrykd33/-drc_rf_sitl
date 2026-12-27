@@ -18,6 +18,13 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Read R2 version markers
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: aws --endpoint-url https://b091e45df4eec569cbb078b18ea46ce9.r2.cloudflarestorage.com s3api get-object --bucket drc-releases --key firmware/manifest.json catalog.json
       - id: rf
         name: Check official stable releases against DRC and R2
         env:
@@ -46,21 +53,11 @@ jobs:
           legacy = [tag.split('/')[1] for tag in tags if tag.startswith('release/4.6.')]
           if legacy:
               candidates.insert(0,max(legacy,key=parts))
+          manifest = json.loads(pathlib.Path('catalog.json').read_text())
           for version in dict.fromkeys(candidates):
               sha = gh('commits/release%2F'+version)['sha']
               if sha == pin:
                   continue
-              if version.startswith('4.6.'):
-                  tree = gh(f'git/trees/{sha}?recursive=1')
-                  assert not tree['truncated']
-                  files = {item['path'] for item in tree['tree']}
-                  required = set(pathlib.Path('drc-rf-sitl/sitl_sources.txt').read_text().split())
-                  required.discard('src/main/flight/tune_advisor.c')
-                  missing = sorted(required-files)
-                  if missing:
-                      print(f'::notice::RF {version} lacks required DRC sources: '+', '.join(missing))
-                      continue
-              manifest = json.loads(get('https://pub-b2e897de02134599af1d2bd002d325f9.r2.dev/firmware/manifest.json'))
               marker = 'synced_rf_46' if version.startswith('4.6.') else 'synced_rf_version'
               if parts(version) > parts(manifest.get(marker,'0')):
                   break
@@ -68,12 +65,15 @@ jobs:
               raise SystemExit(0)
           assert re.fullmatch('[0-9a-f]{40}',sha) and firmware_version(sha)==parts(version)
           digest = hashlib.sha256(get('https://codeload.github.com/rotorflight/rotorflight-firmware/tar.gz/'+sha)).hexdigest()
+          if version == '4.6.0':
+              assert sha == '118e9120260bb33f46df4f92052fb0e9fd4e9ebc'
+              assert digest == 'd4762d346fb658100912748dba88d80a585e19219494f7f71b04e119f0bf85a1'
           with open(os.environ['GITHUB_OUTPUT'],'a') as out:
               print(f'commit={sha}\ndigest={digest}\nversion={version}',file=out)
 
   build:
     needs: check
-    if: needs.check.outputs.commit != ''
+    if: needs.check.outputs.commit != '' && !startsWith(needs.check.outputs.version, '4.6.')
     env:
       RF_COMMIT: ${{ needs.check.outputs.commit }}
       RF_SHA256: ${{ needs.check.outputs.digest }}
@@ -173,8 +173,21 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  legacy:
+    needs: check
+    if: startsWith(needs.check.outputs.version, '4.6.')
+    uses: ./.github/workflows/test-rf46.yml
+    with:
+      revision: ${{ needs.check.outputs.commit }}
+      digest: ${{ needs.check.outputs.digest }}
+      version: ${{ needs.check.outputs.version }}
+
   publish:
-    needs: [check, build]
+    needs: [check, build, legacy]
+    if: >-
+      !cancelled() && needs.check.result == 'success' &&
+      ((needs.build.result == 'success' && needs.legacy.result == 'skipped') ||
+       (needs.legacy.result == 'success' && needs.build.result == 'skipped'))
     concurrency: r2-sitl
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -245,6 +258,13 @@ jobs:
               path = f'firmware/{filename}' if windows else f'firmware/{target}/{digest}/{filename}'
               entry = dict(rf_version=rf,rf_commit=os.environ['RF_COMMIT'],version=version,file=filename,url=base+path,sha256=digest)
               old = catalog.get('versions',[])
+              for previous in old:
+                  if previous['sha256'] in {
+                      'e0a5287cb538141355beb98b6213166f9a83c987c3737629ac89a7fa1692a7f0',
+                      '6664495907e2b59a4805fdaaec86362ee0db895796c89f4e2a0bf2d45256c189',
+                      'd87b68fbaa43d4cdc4864ab5483a097f93453b93403fbad46cd29729b428f905',
+                  }:
+                      previous.setdefault('rf_version','4.7.0')
               assert all(e['version']!=version or e['sha256']==digest for e in old)
               api('put',path,'--body',target,'--content-type','application/octet-stream')
               api('get',path,'readback')
