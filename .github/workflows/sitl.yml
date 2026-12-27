@@ -1,0 +1,145 @@
+name: Rotorflight SITL builds and drafts
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]*.[0-9]*.[0-9]*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref_type != 'tag' || (github.event.created && !github.event.deleted)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-x64
+          - runner: macos-15
+            target: macos-arm64
+          - runner: windows-2022
+            target: windows-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
+        with:
+          msystem: UCRT64
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+      - name: Build Windows host
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set -eu
+          cmake -S drc-rf-sitl -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 3
+          ./build/drc_rf_sitl.exe && exit 1 || test $? = 2
+      - name: Build Unix host
+        if: runner.os != 'Windows'
+        run: |
+          cmake -S drc-rf-sitl -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 3
+      - name: Exercise Unix socket, firmware startup, tick and shutdown
+        if: runner.os != 'Windows'
+        shell: python
+        run: |
+          import socket, struct, subprocess, tempfile, pathlib
+          binary = pathlib.Path("build/drc_rf_sitl").resolve()
+          with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as listener:
+              path = tmp + "/sitl.sock"
+              listener.bind(path)
+              listener.listen(1)
+              listener.settimeout(15)
+              proc = subprocess.Popen([binary, "--pipe", path], cwd=tmp)
+              try:
+                  with listener.accept()[0] as conn, conn.makefile("rb") as reply:
+                      conn.settimeout(20)
+                      def exchange(op, body, size):
+                          def header(n):
+                              return struct.pack("<IHHI", 0x54495344, 1, op, n)
+                          conn.sendall(header(len(body)) + body)
+                          if reply.read(12) != header(size):
+                              raise RuntimeError("Invalid header for opcode " + str(op))
+                          result = reply.read(size)
+                          if len(result) != size:
+                              raise RuntimeError("Short reply")
+                          return result
+                      init = struct.pack("<4096sBiBB", b"test.bin", 1, 0, 0, 0)
+                      if exchange(1, init, 4) != bytes(4):
+                          raise RuntimeError("Firmware initialization failed")
+                      exchange(2, struct.pack("<I", 500) + bytes(139), 200)
+                      exchange(13, b"", 0)
+                  if proc.wait(timeout=15):
+                      raise RuntimeError("Shutdown failed")
+              finally:
+                  if proc.poll() is None:
+                      proc.kill()
+                      proc.wait()
+      - name: Package standalone host
+        shell: bash
+        run: |
+          set -eu
+          mkdir stage dist
+          cp drc-rf-sitl/{LICENSE,README.md} stage/
+          echo "$GITHUB_SHA" > stage/BUILD_COMMIT.txt
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp build/drc_rf_sitl.exe stage/
+            7z a dist/drc_rf_sitl-windows-x64.zip ./stage/*
+          else
+            cp build/drc_rf_sitl stage/
+            tar -czf dist/drc_rf_sitl-${{ matrix.target }}.tar.gz -C stage .
+          fi
+      - uses: actions/upload-artifact@v6
+        with:
+          name: sitl-${{ matrix.target }}
+          path: dist/*
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: sitl-*
+          merge-multiple: true
+          path: dist
+      - name: Verify packages and generate checksums
+        working-directory: dist
+        run: |
+          unzip -tq drc_rf_sitl-windows-x64.zip
+          for target in linux-x64 macos-arm64; do
+            test "$(tar -xzOf drc_rf_sitl-$target.tar.gz ./BUILD_COMMIT.txt)" = "$GITHUB_SHA"
+          done
+          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Prepare unpublished release on a new version tag
+        if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]
+          test "$(gh api --method GET "repos/$GH_REPO/commits" -f "sha=refs/tags/$TAG" -f per_page=1 --jq '.[0].sha')" = "$GITHUB_SHA"
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name' > tags.txt
+          if grep -Fxq "$TAG" tags.txt; then echo "Release exists for $TAG"; exit 1; fi
+          flags=()
+          if [[ "${TAG%%+*}" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$TAG" dist/* --draft --verify-tag --generate-notes "${flags[@]}" \
+            --title "DRC Rotorflight SITL $TAG" \
+            --notes "Standalone SITL hosts for Windows x64, Linux x64 and macOS arm64. Unix builds require a simulator with Unix socket transport. See README.md in each package."
