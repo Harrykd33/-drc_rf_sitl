@@ -32,6 +32,7 @@ jobs:
           set -euo pipefail
           for rev in "$RF_COMMIT" 60dc516a0595ec358701da5153336e2e6d0e1fc6; do
             curl -fsSL --retry 3 "https://codeload.github.com/rotorflight/rotorflight-firmware/tar.gz/$rev" -o "$rev.tgz"
+            sha256sum "$rev.tgz"
             mkdir "$rev"
             tar xzf "$rev.tgz" --strip-components=1 -C "$rev"
           done
@@ -101,6 +102,8 @@ jobs:
           #define strcasestr drc_contains
           #endif
           """ + cli.read_text())
+
+          edit(main / "sensors/esc_sensor.c", "getMotorDmaOutput(currentEsc)->protocolControl.requestTelemetry = true;", "/* Virtual ESC telemetry is injected by sitl_update_esc. */")
           PY
       - uses: msys2/setup-msys2@v2
         if: runner.os == 'Windows'
@@ -185,3 +188,26 @@ jobs:
                   if proc.poll() is None:
                       proc.kill()
                       proc.wait()
+      - name: Package standalone host
+        shell: bash
+        run: |
+          set -eu
+          mkdir stage dist
+          cp drc-rf-sitl/{LICENSE,README.md} stage/
+          echo "$GITHUB_SHA" > stage/BUILD_COMMIT.txt
+          echo "$RF_COMMIT" > stage/RF_COMMIT.txt
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp build/drc_rf_sitl.exe stage/
+            7z a dist/drc_rf_sitl-windows-x64.zip ./stage/*
+          else
+            cp build/drc_rf_sitl stage/
+            tar -czf dist/drc_rf_sitl-${{ matrix.target }}.tar.gz -C stage .
+          fi
+      - uses: actions/upload-artifact@v6
+        with:
+          name: sitl-${{ matrix.target }}
+          path: dist/*
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 30
+
