@@ -1,0 +1,86 @@
+name: Publish Unix SITL to R2
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+permissions:
+  contents: read
+  actions: read
+concurrency: r2-sitl
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' || github.event_name == 'release' && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Verify and unpack tested binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            # Manual bootstrap only, never replace a newer catalog.
+            version=2.2.0
+            commit=69e7979f2d5cf4cca507d158224e4388bd521946
+            gh run download 52061581595 -n sitl-linux-x64 -n sitl-macos-arm64
+            mv sitl-*/*.tar.gz .
+          else
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            version=${GITHUB_REF_NAME#v}
+            commit=$GITHUB_SHA
+            gh release download "$GITHUB_REF_NAME" -p 'drc_rf_sitl-*.tar.gz'
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          for target in linux-x64 macos-arm64; do
+            archive=drc_rf_sitl-$target.tar.gz
+            test "$(tar xOzf "$archive" ./BUILD_COMMIT.txt)" = "$commit"
+            tar xOzf "$archive" ./drc_rf_sitl > "$target"
+          done
+          file linux-x64 | grep 'ELF 64-bit.*x86-64'
+          file macos-arm64 | grep 'Mach-O 64-bit.*arm64'
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            sha256sum -c <<'EOF'
+          e0a5287cb538141355beb98b6213166f9a83c987c3737629ac89a7fa1692a7f0  linux-x64
+          6664495907e2b59a4805fdaaec86362ee0db895796c89f4e2a0bf2d45256c189  macos-arm64
+          EOF
+          fi
+      - name: Upload and verify both hosts before updating manifest
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess, urllib.request
+          from pathlib import Path
+          base = 'https://pub-b2e897de02134599af1d2bd002d325f9.r2.dev/'
+          version = os.environ['VERSION']
+          def api(action, key, *args):
+              cmd = ['aws','--endpoint-url','https://b091e45df4eec569cbb078b18ea46ce9.r2.cloudflarestorage.com','s3api',action+'-object','--bucket','drc-releases','--key',key,*args]
+              return json.loads(subprocess.check_output(cmd))
+          key = 'firmware/manifest.json'
+          etag = api('get',key,'before.json')['ETag']
+          m = json.loads(Path('before.json').read_bytes())
+          assert m['schema']==1 and m['versions']
+          def parts(v): return tuple(map(int,v.split('.')))
+          for target in ('linux-x64','macos-arm64'):
+              catalog = m.setdefault('platforms',{}).setdefault(target,{})
+              assert parts(catalog.get('latest','0')) <= parts(version)
+              data = Path(target).read_bytes()
+              digest = hashlib.sha256(data).hexdigest()
+              path = f'firmware/{target}/{digest}/drc_rf_sitl'
+              entry = dict(version=version,file='drc_rf_sitl',url=base+path,sha256=digest)
+              old = catalog.get('versions',[])
+              assert all(e['version']!=version or e['sha256']==digest for e in old)
+              api('put',path,'--body',target,'--content-type','application/octet-stream')
+              assert urllib.request.urlopen(base+path,timeout=30).read()==data
+              print('Verified',path)
+              catalog.update(latest=version,versions=[entry]+[e for e in old if e['version']!=version])
+          Path('new.json').write_text(json.dumps(m,indent=2)+'\n')
+          api('put',key,'--body','new.json','--content-type','application/json','--cache-control','no-cache','--if-match',etag)
+          api('get',key,'check.json')
+          assert json.loads(Path('check.json').read_bytes())==m
+          PY
