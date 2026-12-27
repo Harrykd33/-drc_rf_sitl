@@ -1,6 +1,17 @@
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+using Channel = HANDLE;
+#else
+#include <cerrno>
+#include <csignal>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+using Channel = int;
+#endif
+#include <cstdint>
 #include "drc_sitl_protocol.h"
 #include "rf_bridge.hpp"
 #include "host_serial.hpp"
@@ -10,22 +21,34 @@
 #include <vector>
 
 namespace {
-bool read_all(HANDLE pipe, void *data, DWORD size) {
+bool read_all(Channel pipe, void *data, uint32_t size) {
     auto p = static_cast<char *>(data);
     while (size) {
+#ifdef _WIN32
         DWORD n;
         if (!ReadFile(pipe, p, size, &n, nullptr) || !n) return false;
+#else
+        const auto n = ::read(pipe, p, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+#endif
         p += n;
         size -= n;
     }
     return true;
 }
 
-bool write_all(HANDLE pipe, const void *data, DWORD size) {
+bool write_all(Channel pipe, const void *data, uint32_t size) {
     auto p = static_cast<const char *>(data);
     while (size) {
+#ifdef _WIN32
         DWORD n;
         if (!WriteFile(pipe, p, size, &n, nullptr) || !n) return false;
+#else
+        const auto n = ::write(pipe, p, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+#endif
         p += n;
         size -= n;
     }
@@ -33,13 +56,13 @@ bool write_all(HANDLE pipe, const void *data, DWORD size) {
 }
 
 struct Request {
-    HANDLE pipe;
+    Channel pipe;
     DrcSitlHeader h;
 
     template<class T> bool receive(T &body) const {
         return h.payload_bytes == sizeof(T) && read_all(pipe, &body, sizeof(T));
     }
-    bool reply(const void *data = nullptr, DWORD size = 0) const {
+    bool reply(const void *data = nullptr, uint32_t size = 0) const {
         auto header = h;
         header.payload_bytes = size;
         return write_all(pipe, &header, sizeof(header)) && write_all(pipe, data, size);
@@ -117,7 +140,7 @@ struct Request {
     }
 };
 
-int run(HANDLE pipe) {
+int run(Channel pipe) {
     Request req{pipe, {}};
     bool initialized = false;
     while (read_all(pipe, &req.h, sizeof(req.h))) {
@@ -143,15 +166,36 @@ int run(HANDLE pipe) {
 
 int main(int argc, char **argv) {
     if (argc != 3 || std::strcmp(argv[1], "--pipe")) return 2;
+#ifdef _WIN32
     std::wstring name;
     for (const unsigned char c : std::string(argv[2])) name += wchar_t(c);
-    HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+    Channel pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                               OPEN_EXISTING, 0, nullptr);
     if (pipe == INVALID_HANDLE_VALUE) return 1;
     // The board logs every flash word during EEPROM initialization.
     std::freopen("NUL", "w", stdout);
+#else
+    // The simulator owns the listening socket in a private directory.
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (!*argv[2] || std::strlen(argv[2]) >= sizeof(addr.sun_path)) return 2;
+    std::strcpy(addr.sun_path, argv[2]);
+    std::signal(SIGPIPE, SIG_IGN);
+    std::freopen("/dev/null", "w", stdout);
+    Channel pipe = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (pipe < 0) return 1;
+    if (::connect(pipe, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
+        std::perror("SITL socket");
+        ::close(pipe);
+        return 1;
+    }
+#endif
     int result = run(pipe);
     rf_bridge_shutdown();
+#ifdef _WIN32
     CloseHandle(pipe);
+#else
+    ::close(pipe);
+#endif
     return result;
 }
