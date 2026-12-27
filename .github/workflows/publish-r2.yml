@@ -54,7 +54,7 @@ jobs:
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, subprocess, urllib.request
+          import hashlib, json, os, subprocess
           from pathlib import Path
           base = 'https://pub-b2e897de02134599af1d2bd002d325f9.r2.dev/'
           version = os.environ['VERSION']
@@ -76,7 +76,8 @@ jobs:
               old = catalog.get('versions',[])
               assert all(e['version']!=version or e['sha256']==digest for e in old)
               api('put',path,'--body',target,'--content-type','application/octet-stream')
-              assert urllib.request.urlopen(base+path,timeout=30).read()==data
+              api('get',path,'readback')
+              assert Path('readback').read_bytes()==data
               print('Verified',path)
               catalog.update(latest=version,versions=[entry]+[e for e in old if e['version']!=version])
           Path('new.json').write_text(json.dumps(m,indent=2)+'\n')
