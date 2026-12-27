@@ -1,7 +1,7 @@
 name: Sync stable Rotorflight SITL
 on:
   schedule:
-    - cron: '17 */6 * * *'
+    - cron: '17 8 * * *'
   workflow_dispatch:
 permissions:
   contents: read
