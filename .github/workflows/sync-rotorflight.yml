@@ -40,16 +40,33 @@ jobs:
           pin = re.search(r'set\(RF_COMMIT "([a-f0-9]{40})"',cmake)[1]
           floor = firmware_version(pin)
           print('Stable:',version,'DRC source:',floor)
-          if parts(version) < floor:
-              print('Skipping older upstream firmware')
+          candidates = []
+          if parts(version) >= floor:
+              candidates.append(version)
+          legacy = [tag.split('/')[1] for tag in tags if tag.startswith('release/4.6.')]
+          if legacy:
+              candidates.append(max(legacy,key=parts))
+          for version in dict.fromkeys(candidates):
+              sha = gh('commits/release%2F'+version)['sha']
+              if sha == pin:
+                  continue
+              if version.startswith('4.6.'):
+                  tree = gh(f'git/trees/{sha}?recursive=1')
+                  assert not tree['truncated']
+                  files = {item['path'] for item in tree['tree']}
+                  required = set(pathlib.Path('drc-rf-sitl/sitl_sources.txt').read_text().split())
+                  required.discard('src/main/flight/tune_advisor.c')
+                  missing = sorted(required-files)
+                  if missing:
+                      print(f'::notice::RF {version} lacks required DRC sources: '+', '.join(missing))
+                      continue
+              manifest = json.loads(get('https://pub-b2e897de02134599af1d2bd002d325f9.r2.dev/firmware/manifest.json'))
+              marker = 'synced_rf_46' if version.startswith('4.6.') else 'synced_rf_version'
+              if parts(version) > parts(manifest.get(marker,'0')):
+                  break
+          else:
               raise SystemExit(0)
-          manifest = json.loads(get('https://pub-b2e897de02134599af1d2bd002d325f9.r2.dev/firmware/manifest.json'))
-          if parts(version) <= parts(manifest.get('synced_rf_version','0')):
-              raise SystemExit(0)
-          sha = gh('commits/release%2F'+version)['sha']
           assert re.fullmatch('[0-9a-f]{40}',sha) and firmware_version(sha)==parts(version)
-          if sha == pin:
-              raise SystemExit(0)
           digest = hashlib.sha256(get('https://codeload.github.com/rotorflight/rotorflight-firmware/tar.gz/'+sha)).hexdigest()
           with open(os.environ['GITHUB_OUTPUT'],'a') as out:
               print(f'commit={sha}\ndigest={digest}\nversion={version}',file=out)
@@ -211,15 +228,19 @@ jobs:
           m = json.loads(Path('before.json').read_bytes())
           assert m['schema']==1 and m['versions']
           def parts(v): return tuple(map(int,v.split('.')))
-          if parts(rf) <= parts(m.get('synced_rf_version','0')):
+          legacy = rf.startswith('4.6.')
+          marker = 'synced_rf_46' if legacy else 'synced_rf_version'
+          if parts(rf) <= parts(m.get(marker,'0')):
               raise SystemExit(0)
           major, minor, patch = max(parts(c['latest']) for c in [m,*m.get('platforms',{}).values()])
           version = f'{major}.{minor}.{patch+1}'
-          m['synced_rf_version'] = rf
+          m[marker] = rf
+          if legacy:
+              version = rf
           for target in ('linux-x64','macos-arm64','windows-x64'):
               windows = target == 'windows-x64'
               catalog = m if windows else m.setdefault('platforms',{}).setdefault(target,{})
-              assert parts(catalog.get('latest','0')) <= parts(version)
+              assert legacy or parts(catalog.get('latest','0')) <= parts(version)
               data = Path(target).read_bytes()
               digest = hashlib.sha256(data).hexdigest()
               filename = f'drc_rf_sitl_{version}.exe' if windows else 'drc_rf_sitl'
@@ -231,7 +252,11 @@ jobs:
               api('get',path,'readback')
               assert Path('readback').read_bytes()==data
               print('Verified',path)
-              catalog.update(latest=version,versions=[entry]+[e for e in old if e['version']!=version])
+              remaining = [e for e in old if e['version']!=version]
+              if legacy:
+                  catalog['versions'] = remaining + [entry]
+              else:
+                  catalog.update(latest=version,versions=[entry]+remaining)
           Path('new.json').write_text(json.dumps(m,indent=2)+'\n')
           api('put',key,'--body','new.json','--content-type','application/json','--cache-control','no-cache','--if-match',etag)
           api('get',key,'check.json')
