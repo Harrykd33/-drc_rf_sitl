@@ -32,11 +32,15 @@ jobs:
           set -euo pipefail
           for rev in "$RF_COMMIT" 60dc516a0595ec358701da5153336e2e6d0e1fc6; do
             curl -fsSL --retry 3 "https://codeload.github.com/rotorflight/rotorflight-firmware/tar.gz/$rev" -o "$rev.tgz"
-            sha256sum "$rev.tgz"
+            case "$rev" in
+              118e*) sum=d4762d346fb658100912748dba88d80a585e19219494f7f71b04e119f0bf85a1 ;;
+              *) sum=2581a61193b5342224ac13eb140279066c8d464e237ae4a7f76de68c7d06ca00 ;;
+            esac
+            echo "$sum  $rev.tgz" | sha256sum -c -
             mkdir "$rev"
             tar xzf "$rev.tgz" --strip-components=1 -C "$rev"
           done
-          python3 - "$RF_COMMIT" 60dc516a0595ec358701da5153336e2e6d0e1fc6 <<'PY'
+          python3 -X utf8 - "$RF_COMMIT" 60dc516a0595ec358701da5153336e2e6d0e1fc6 <<'PY'
           """Prepare a build-local 4.6 checkout with the DRC simulator hardware layer."""
           from pathlib import Path
           import shutil
