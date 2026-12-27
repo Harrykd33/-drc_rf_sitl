@@ -1,0 +1,239 @@
+name: Sync stable Rotorflight SITL
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: rf-stable-sync
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.rf.outputs.commit }}
+      digest: ${{ steps.rf.outputs.digest }}
+      version: ${{ steps.rf.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: rf
+        name: Check official stable releases against DRC and R2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64, hashlib, json, os, pathlib, re, subprocess
+          def gh(path):
+              return json.loads(subprocess.check_output(['gh','api','repos/rotorflight/rotorflight-firmware/'+path]))
+          def parts(v): return tuple(map(int,v.split('.')))
+          def get(url):
+              return subprocess.check_output(['curl','-fsSL','--retry','3',url])
+          def firmware_version(sha):
+              header = base64.b64decode(gh(f'contents/src/main/build/version.h?ref={sha}')['content']).decode()
+              return tuple(int(re.search(r'#define\s+FC_VERSION_'+field+r'\s+(\d+)',header)[1]) for field in ('MAJOR','MINOR','PATCH_LEVEL'))
+          releases = gh('releases?per_page=100')
+          tags = [r['tag_name'] for r in releases if not r['draft'] and not r['prerelease'] and re.fullmatch(r'release/\d+\.\d+\.\d+',r['tag_name'])]
+          version = max((tag.split('/')[1] for tag in tags),key=parts)
+          cmake = pathlib.Path('drc-rf-sitl/CMakeLists.txt').read_text()
+          pin = re.search(r'set\(RF_COMMIT "([a-f0-9]{40})"',cmake)[1]
+          floor = firmware_version(pin)
+          print('Stable:',version,'DRC source:',floor)
+          if parts(version) < floor:
+              print('Skipping older upstream firmware')
+              raise SystemExit(0)
+          manifest = json.loads(get('https://pub-b2e897de02134599af1d2bd002d325f9.r2.dev/firmware/manifest.json'))
+          if parts(version) <= parts(manifest.get('synced_rf_version','0')):
+              raise SystemExit(0)
+          sha = gh('commits/release%2F'+version)['sha']
+          assert re.fullmatch('[0-9a-f]{40}',sha) and firmware_version(sha)==parts(version)
+          if sha == pin:
+              raise SystemExit(0)
+          digest = hashlib.sha256(get('https://codeload.github.com/rotorflight/rotorflight-firmware/tar.gz/'+sha)).hexdigest()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as out:
+              print(f'commit={sha}\ndigest={digest}\nversion={version}',file=out)
+
+  build:
+    needs: check
+    if: needs.check.outputs.commit != ''
+    env:
+      RF_COMMIT: ${{ needs.check.outputs.commit }}
+      RF_SHA256: ${{ needs.check.outputs.digest }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-x64
+          - runner: macos-15
+            target: macos-arm64
+          - runner: windows-2022
+            target: windows-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
+        with:
+          msystem: UCRT64
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+      - name: Build Windows host
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set -eu
+          cmake -S drc-rf-sitl -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DRF_COMMIT="$RF_COMMIT" -DRF_SHA256="$RF_SHA256"
+          cmake --build build --parallel 3
+          ./build/drc_rf_sitl.exe && exit 1 || test $? = 2
+      - name: Build Unix host
+        if: runner.os != 'Windows'
+        run: |
+          cmake -S drc-rf-sitl -B build -DCMAKE_BUILD_TYPE=Release -DRF_COMMIT="$RF_COMMIT" -DRF_SHA256="$RF_SHA256"
+          cmake --build build --parallel 3
+      - name: Exercise Unix socket, firmware startup, tick and shutdown
+        if: runner.os != 'Windows'
+        shell: python
+        run: |
+          import socket, struct, subprocess, tempfile, pathlib
+          binary = pathlib.Path("build/drc_rf_sitl").resolve()
+          with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as listener:
+              path = tmp + "/sitl.sock"
+              listener.bind(path)
+              listener.listen(1)
+              listener.settimeout(15)
+              proc = subprocess.Popen([binary, "--pipe", path], cwd=tmp)
+              try:
+                  with listener.accept()[0] as conn, conn.makefile("rb") as reply:
+                      conn.settimeout(20)
+                      def exchange(op, body, size):
+                          def header(n):
+                              return struct.pack("<IHHI", 0x54495344, 1, op, n)
+                          conn.sendall(header(len(body)) + body)
+                          if reply.read(12) != header(size):
+                              raise RuntimeError("Invalid header for opcode " + str(op))
+                          result = reply.read(size)
+                          if len(result) != size:
+                              raise RuntimeError("Short reply")
+                          return result
+                      init = struct.pack("<4096sBiBB", b"test.bin", 1, 0, 0, 0)
+                      if exchange(1, init, 4) != bytes(4):
+                          raise RuntimeError("Firmware initialization failed")
+                      exchange(2, struct.pack("<I", 500) + bytes(139), 200)
+                      exchange(13, b"", 0)
+                  if proc.wait(timeout=15):
+                      raise RuntimeError("Shutdown failed")
+              finally:
+                  if proc.poll() is None:
+                      proc.kill()
+                      proc.wait()
+      - name: Package standalone host
+        shell: bash
+        run: |
+          set -eu
+          mkdir stage dist
+          cp drc-rf-sitl/{LICENSE,README.md} stage/
+          echo "$GITHUB_SHA" > stage/BUILD_COMMIT.txt
+          echo "$RF_COMMIT" > stage/RF_COMMIT.txt
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp build/drc_rf_sitl.exe stage/
+            7z a dist/drc_rf_sitl-windows-x64.zip ./stage/*
+          else
+            cp build/drc_rf_sitl stage/
+            tar -czf dist/drc_rf_sitl-${{ matrix.target }}.tar.gz -C stage .
+          fi
+      - uses: actions/upload-artifact@v6
+        with:
+          name: sitl-${{ matrix.target }}
+          path: dist/*
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: [check, build]
+    concurrency: r2-sitl
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RF_VERSION: ${{ needs.check.outputs.version }}
+      RF_COMMIT: ${{ needs.check.outputs.commit }}
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: sitl-*
+          merge-multiple: true
+      - name: Verify all packages
+        run: |
+          set -euo pipefail
+          for target in linux-x64 macos-arm64; do
+            archive=drc_rf_sitl-$target.tar.gz
+            test "$(tar xOzf "$archive" ./RF_COMMIT.txt)" = "$RF_COMMIT"
+            tar xOzf "$archive" ./drc_rf_sitl > "$target"
+          done
+          python3 - <<'PY'
+          import os, zipfile
+          from pathlib import Path
+          with zipfile.ZipFile('drc_rf_sitl-windows-x64.zip') as archive:
+              def member(name):
+                  item, = [i for i in archive.infolist() if Path(i.filename).name == name]
+                  return archive.read(item)
+              assert member('RF_COMMIT.txt').decode().strip() == os.environ['RF_COMMIT']
+              Path('windows-x64').write_bytes(member('drc_rf_sitl.exe'))
+          PY
+          file windows-x64 | grep -E 'PE32\+ executable.*x86-64'
+          file linux-x64 | grep 'ELF 64-bit.*x86-64'
+          file macos-arm64 | grep 'Mach-O 64-bit.*arm64'
+      - name: Upload and verify all release hosts before updating manifest
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+          base = 'https://pub-b2e897de02134599af1d2bd002d325f9.r2.dev/'
+          rf = os.environ['RF_VERSION']
+          def api(action, key, *args):
+              cmd = ['aws','--endpoint-url','https://b091e45df4eec569cbb078b18ea46ce9.r2.cloudflarestorage.com','s3api',action+'-object','--bucket','drc-releases','--key',key,*args]
+              return json.loads(subprocess.check_output(cmd))
+          key = 'firmware/manifest.json'
+          etag = api('get',key,'before.json')['ETag']
+          m = json.loads(Path('before.json').read_bytes())
+          assert m['schema']==1 and m['versions']
+          def parts(v): return tuple(map(int,v.split('.')))
+          if parts(rf) <= parts(m.get('synced_rf_version','0')):
+              raise SystemExit(0)
+          major, minor, patch = max(parts(c['latest']) for c in [m,*m.get('platforms',{}).values()])
+          version = f'{major}.{minor}.{patch+1}'
+          m['synced_rf_version'] = rf
+          for target in ('linux-x64','macos-arm64','windows-x64'):
+              windows = target == 'windows-x64'
+              catalog = m if windows else m.setdefault('platforms',{}).setdefault(target,{})
+              assert parts(catalog.get('latest','0')) <= parts(version)
+              data = Path(target).read_bytes()
+              digest = hashlib.sha256(data).hexdigest()
+              filename = f'drc_rf_sitl_{version}.exe' if windows else 'drc_rf_sitl'
+              path = f'firmware/{filename}' if windows else f'firmware/{target}/{digest}/{filename}'
+              entry = dict(rf_version=rf,rf_commit=os.environ['RF_COMMIT'],version=version,file=filename,url=base+path,sha256=digest)
+              old = catalog.get('versions',[])
+              assert all(e['version']!=version or e['sha256']==digest for e in old)
+              api('put',path,'--body',target,'--content-type','application/octet-stream')
+              api('get',path,'readback')
+              assert Path('readback').read_bytes()==data
+              print('Verified',path)
+              catalog.update(latest=version,versions=[entry]+[e for e in old if e['version']!=version])
+          Path('new.json').write_text(json.dumps(m,indent=2)+'\n')
+          api('put',key,'--body','new.json','--content-type','application/json','--cache-control','no-cache','--if-match',etag)
+          api('get',key,'check.json')
+          assert json.loads(Path('check.json').read_bytes())==m
+          PY
