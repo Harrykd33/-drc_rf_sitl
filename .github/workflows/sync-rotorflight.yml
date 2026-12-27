@@ -45,7 +45,7 @@ jobs:
               candidates.append(version)
           legacy = [tag.split('/')[1] for tag in tags if tag.startswith('release/4.6.')]
           if legacy:
-              candidates.append(max(legacy,key=parts))
+              candidates.insert(0,max(legacy,key=parts))
           for version in dict.fromkeys(candidates):
               sha = gh('commits/release%2F'+version)['sha']
               if sha == pin:
@@ -232,11 +232,9 @@ jobs:
           marker = 'synced_rf_46' if legacy else 'synced_rf_version'
           if parts(rf) <= parts(m.get(marker,'0')):
               raise SystemExit(0)
-          major, minor, patch = max(parts(c['latest']) for c in [m,*m.get('platforms',{}).values()])
+          major, minor, patch = max(parts(e['version']) for c in [m,*m.get('platforms',{}).values()] for e in c['versions'])
           version = f'{major}.{minor}.{patch+1}'
           m[marker] = rf
-          if legacy:
-              version = rf
           for target in ('linux-x64','macos-arm64','windows-x64'):
               windows = target == 'windows-x64'
               catalog = m if windows else m.setdefault('platforms',{}).setdefault(target,{})
@@ -253,7 +251,7 @@ jobs:
               assert Path('readback').read_bytes()==data
               print('Verified',path)
               remaining = [e for e in old if e['version']!=version]
-              if legacy:
+              if not legacy and m.get('synced_rf_46'):
                   catalog['versions'] = remaining + [entry]
               else:
                   catalog.update(latest=version,versions=[entry]+remaining)
