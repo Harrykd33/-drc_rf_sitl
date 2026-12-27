@@ -69,6 +69,17 @@ jobs:
           void rf_bridge_read_tune_advisor(SimTuneAdvisorSnapshot *out) {
               if (out) *out = {};
           }""" + body[j:])
+
+          # Use the simulator's host-side interrupt and debug abstractions.
+          for name in ("build/atomic.h", "drivers/nvic.h", "common/printf.c"):
+              shutil.copyfile(hw / name, main / name)
+          edit(main / "target/SITL/target.h", "#define U_ID_0", """#ifndef __unused
+          #define __unused __attribute__((unused))
+          #endif
+          #define U_ID_0""")
+          edit(main / "flight/servos.c", "IOConfigGPIOAF(io, IOCFG_AF_PP, timer[index]->alternateFunction);", "/* No physical alternate function on SITL. */")
+          edit(main / "sensors/acceleration_init.c", "accelerationRuntime.calibrationKey = (crc16_ccitt_update(0, (void *)UID_BASE, 12)", """const uint32_t uid[3] = { U_ID_0, U_ID_1, U_ID_2 };
+              accelerationRuntime.calibrationKey = (crc16_ccitt_update(0, (void *)uid, sizeof(uid))""")
           PY
       - uses: msys2/setup-msys2@v2
         if: runner.os == 'Windows'
@@ -84,7 +95,7 @@ jobs:
         run: |
           set -e
           cmake -S drc-rf-sitl -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DRF_COMMIT="$RF_COMMIT" -DRF_SOURCE_DIR="$PWD/$RF_COMMIT"
-          cmake --build build --parallel 3 -- -k 2>&1 | tee build.log; test -f build/drc_rf_sitl || test -f build/drc_rf_sitl.exe
+          cmake --build build --parallel 3 -- -k 0 2>&1 | tee build.log; test -f build/drc_rf_sitl || test -f build/drc_rf_sitl.exe
           ./build/drc_rf_sitl.exe && exit 1 || test $? = 2
       - name: Build Unix host
         if: runner.os != 'Windows'
