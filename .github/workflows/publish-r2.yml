@@ -1,6 +1,11 @@
 name: Publish SITL to R2
 on:
   workflow_dispatch:
+    inputs:
+      repair_repo_url:
+        description: Update only the repository URL in the live manifest
+        type: boolean
+        default: false
   release:
     types: [published]
 permissions:
@@ -8,8 +13,37 @@ permissions:
   actions: read
 concurrency: r2-sitl
 jobs:
+  repair:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.repair_repo_url
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Update only repo_url and verify R2 readback
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          def api(action, key, *args):
+              cmd = ['aws','--endpoint-url','https://b091e45df4eec569cbb078b18ea46ce9.r2.cloudflarestorage.com','s3api',action+'-object','--bucket','drc-releases','--key',key,*args]
+              return json.loads(subprocess.check_output(cmd))
+          key = 'firmware/manifest.json'
+          etag = api('get',key,'before.json')['ETag']
+          m = json.loads(Path('before.json').read_bytes())
+          assert m['schema']==1 and m['versions']
+          m['repo_url'] = 'https://github.com/' + os.environ['GITHUB_REPOSITORY']
+          Path('new.json').write_text(json.dumps(m,indent=2)+'\n')
+          api('put',key,'--body','new.json','--content-type','application/json','--cache-control','no-cache','--if-match',etag)
+          api('get',key,'check.json')
+          assert json.loads(Path('check.json').read_bytes())==m
+          PY
   publish:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' || github.event_name == 'release' && !github.event.release.prerelease
+    if: github.event_name == 'workflow_dispatch' && !inputs.repair_repo_url && github.ref == 'refs/heads/main' || github.event_name == 'release' && !github.event.release.prerelease
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
