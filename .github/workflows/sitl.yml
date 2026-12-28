@@ -89,6 +89,11 @@ jobs:
         run: |
           set -eu
           mkdir stage dist
+          header=(build/rotorflight-firmware-*/src/main/build/version.h)
+          test "${#header[@]}" = 1
+          rf=$(awk '$2=="FC_VERSION_MAJOR"{a=$3} $2=="FC_VERSION_MINOR"{b=$3} $2=="FC_VERSION_PATCH_LEVEL"{c=$3} END{print a "." b "." c}' "${header[0]}")
+          [[ "$rf" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "$rf" > stage/RF_VERSION.txt
           cp drc-rf-sitl/{LICENSE,README.md} stage/
           echo "$GITHUB_SHA" > stage/BUILD_COMMIT.txt
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -121,7 +126,12 @@ jobs:
         working-directory: dist
         run: |
           unzip -tq drc_rf_sitl-windows-x64.zip
+          rf=$(tar xOzf drc_rf_sitl-linux-x64.tar.gz ./RF_VERSION.txt)
+          [[ "$rf" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(unzip -p drc_rf_sitl-windows-x64.zip '*RF_VERSION.txt')" = "$rf"
+          echo "RF_VERSION=$rf" >> "$GITHUB_ENV"
           for target in linux-x64 macos-arm64; do
+            test "$(tar xOzf drc_rf_sitl-$target.tar.gz ./RF_VERSION.txt)" = "$rf"
             test "$(tar -xzOf drc_rf_sitl-$target.tar.gz ./BUILD_COMMIT.txt)" = "$GITHUB_SHA"
           done
           sha256sum *.zip *.tar.gz > SHA256SUMS.txt
@@ -141,5 +151,5 @@ jobs:
           flags=()
           if [[ "${TAG%%+*}" == *-* ]]; then flags+=(--prerelease); fi
           gh release create "$TAG" dist/* --draft --verify-tag --generate-notes "${flags[@]}" \
-            --title "DRC Rotorflight SITL $TAG" \
+            --title "DRC Rotorflight SITL $TAG (RF $RF_VERSION)" \
             --notes "Standalone SITL hosts for Windows x64, Linux x64 and macOS arm64. Unix builds require a simulator with Unix socket transport. See README.md in each package."
