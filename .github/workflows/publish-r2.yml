@@ -22,6 +22,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             # Manual bootstrap only, never replace a newer catalog.
             version=2.2.0
+            rf=4.7.0
             commit=69e7979f2d5cf4cca507d158224e4388bd521946
             gh run download 52061581595 -n sitl-linux-x64 -n sitl-macos-arm64
             mv sitl-*/*.tar.gz .
@@ -38,14 +39,21 @@ jobs:
                   item, = [i for i in archive.infolist() if Path(i.filename).name == name]
                   return archive.read(item)
               assert member('BUILD_COMMIT.txt').decode().strip() == os.environ['GITHUB_SHA']
+              Path('rf.txt').write_bytes(member('RF_VERSION.txt'))
               Path('windows-x64').write_bytes(member('drc_rf_sitl.exe'))
           PY
+            rf=$(cat rf.txt)
+            [[ "$rf" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
             file windows-x64 | grep -E 'PE32\+ executable.*x86-64'
           fi
+          echo "RF_VERSION=$rf" >> "$GITHUB_ENV"
           echo "VERSION=$version" >> "$GITHUB_ENV"
           for target in linux-x64 macos-arm64; do
             archive=drc_rf_sitl-$target.tar.gz
             test "$(tar xOzf "$archive" ./BUILD_COMMIT.txt)" = "$commit"
+            if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+              test "$(tar xOzf "$archive" ./RF_VERSION.txt)" = "$rf"
+            fi
             tar xOzf "$archive" ./drc_rf_sitl > "$target"
           done
           file linux-x64 | grep 'ELF 64-bit.*x86-64'
@@ -68,6 +76,7 @@ jobs:
           import hashlib, json, os, subprocess
           from pathlib import Path
           base = 'https://pub-b2e897de02134599af1d2bd002d325f9.r2.dev/'
+          rf = os.environ['RF_VERSION']
           version = os.environ['VERSION']
           def api(action, key, *args):
               cmd = ['aws','--endpoint-url','https://b091e45df4eec569cbb078b18ea46ce9.r2.cloudflarestorage.com','s3api',action+'-object','--bucket','drc-releases','--key',key,*args]
@@ -88,14 +97,18 @@ jobs:
               digest = hashlib.sha256(data).hexdigest()
               filename = f'drc_rf_sitl_{version}.exe' if windows else 'drc_rf_sitl'
               path = f'firmware/{filename}' if windows else f'firmware/{target}/{digest}/{filename}'
-              entry = dict(version=version,file=filename,url=base+path,sha256=digest)
+              entry = dict(rf_version=rf,version=version,file=filename,url=base+path,sha256=digest)
               old = catalog.get('versions',[])
               assert all(e['version']!=version or e['sha256']==digest for e in old)
               api('put',path,'--body',target,'--content-type','application/octet-stream')
               api('get',path,'readback')
               assert Path('readback').read_bytes()==data
               print('Verified',path)
-              catalog.update(latest=version,versions=[entry]+[e for e in old if e['version']!=version])
+              remaining = [e for e in old if e['version']!=version]
+              if not rf.startswith('4.6.') and any(e['version']==catalog.get('latest') and e.get('rf_version','').startswith('4.6.') for e in remaining):
+                  catalog['versions'] = remaining + [entry]
+              else:
+                  catalog.update(latest=version,versions=[entry]+remaining)
           Path('new.json').write_text(json.dumps(m,indent=2)+'\n')
           api('put',key,'--body','new.json','--content-type','application/json','--cache-control','no-cache','--if-match',etag)
           api('get',key,'check.json')
