@@ -3,21 +3,13 @@ on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  build:
+  build-linux:
     if: github.ref == 'refs/heads/main'
     env:
       RF_VERSION: '4.6.0'
       RF_COMMIT: '118e9120260bb33f46df4f92052fb0e9fd4e9ebc'
       RF_SHA256: 'd4762d346fb658100912748dba88d80a585e19219494f7f71b04e119f0bf85a1'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: linux-x64
-          - runner: macos-latest
-            target: macos-arm64
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
@@ -220,17 +212,18 @@ jobs:
                       proc.wait()
       - uses: actions/upload-artifact@v6
         with:
-          name: sitl-${{ matrix.target }}
+          name: sitl-linux-x64
           path: build/drc_rf_sitl
           if-no-files-found: error
           overwrite: true
-  publish:
-    needs: build
+  publish-linux:
+    concurrency: rf46-manifest
+    needs: build-linux
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v6
         with:
-          pattern: sitl-*
+          pattern: sitl-linux-x64
       - name: Verify architectures, stage and compare public downloads before updating catalog
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -245,7 +238,261 @@ jobs:
           base=https://pub-b2e897de02134599af1d2bd002d325f9.r2.dev/firmware
           r2 "$root/manifest.json" old.json
           cp old.json current.json
-          for target in linux-x64 macos-arm64; do
+          for target in linux-x64; do
+            file=sitl-$target/drc_rf_sitl
+            file "$file"
+            case "$target" in
+              linux-x64) file "$file" | grep -E 'ELF 64-bit.*x86-64' ;;
+              macos-arm64) file "$file" | grep -E 'Mach-O 64-bit.*arm64' ;;
+            esac
+            hash=$(sha256sum "$file" | cut -d' ' -f1)
+            path=$target/$hash/drc_rf_sitl
+            jq -e --arg t "$target" '.schema==1 and ([.platforms[$t].versions[]|select(.version=="2.2.1" and .rf_version=="4.6.0")]|length==1)' current.json
+            jq --arg t "$target" --arg hash "$hash" --arg url "$base/$path" '(.platforms[$t].versions[] | select(.version=="2.2.1")) |= (.sha256=$hash | .url=$url | .file="drc_rf_sitl" | .rf_commit="118e9120260bb33f46df4f92052fb0e9fd4e9ebc")' current.json > next.json
+            mv next.json current.json
+            r2 "$file" "$root/$path" --dryrun
+            r2 "$file" "$root/$path" --cache-control 'public,max-age=31536000,immutable'
+            curl -fsSL --retry 3 "$base/$path" | cmp "$file" -
+          done
+          r2 "$root/manifest.json" - | cmp old.json -
+          r2 current.json "$root/manifest.json" --content-type application/json --cache-control 'no-cache,max-age=60'
+          r2 "$root/manifest.json" - | cmp current.json -
+  build-mac:
+    if: github.ref == 'refs/heads/main'
+    env:
+      RF_VERSION: '4.6.0'
+      RF_COMMIT: '118e9120260bb33f46df4f92052fb0e9fd4e9ebc'
+      RF_SHA256: 'd4762d346fb658100912748dba88d80a585e19219494f7f71b04e119f0bf85a1'
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Backport SITL hardware
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RF_COMMIT" =~ ^[a-f0-9]{40}$ && "$RF_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          for rev in "$RF_COMMIT" 60dc516a0595ec358701da5153336e2e6d0e1fc6; do
+            curl -fsSL --retry 3 "https://codeload.github.com/rotorflight/rotorflight-firmware/tar.gz/$rev" -o "$rev.tgz"
+            case "$rev" in
+              "$RF_COMMIT") sum="$RF_SHA256" ;;
+              *) sum=2581a61193b5342224ac13eb140279066c8d464e237ae4a7f76de68c7d06ca00 ;;
+            esac
+            echo "$sum  $rev.tgz" | sha256sum -c -
+            mkdir "$rev"
+            tar xzf "$rev.tgz" --strip-components=1 -C "$rev"
+          done
+          python3 -X utf8 - "$RF_COMMIT" 60dc516a0595ec358701da5153336e2e6d0e1fc6 <<'PY'
+          """Prepare a build-local 4.6 checkout with the DRC simulator hardware layer."""
+          from pathlib import Path
+          import shutil
+          import sys
+
+          root = Path("drc-rf-sitl")
+          rf = Path(sys.argv[1])
+          main = rf / "src/main"
+          hw = Path(sys.argv[2]) / "src/main"
+
+          def edit(file, before, after):
+              body = file.read_text()
+              if before not in body:
+                  raise ValueError(f"Missing hook in {file}: {before}")
+              file.write_text(body.replace(before, after))
+
+          # Bring over virtual devices and simulator IPC only, keeping 4.6 control laws.
+          shutil.copytree(hw / "target/SITL", main / "target/SITL", dirs_exist_ok=True)
+          for name in ("drivers/serial_tcp.c", "drivers/serial_tcp.h", "drivers/accgyro/accgyro_fake.c", "drivers/accgyro/accgyro_fake.h"):
+              shutil.copyfile(hw / name, main / name)
+
+          # Backport 4.7 lockstep scheduling to the pinned 4.6 tree only.
+          sched = main / "scheduler/scheduler.c"
+          edit(sched, "void scheduler(void)\n{", "extern bool simLockstepActive(void);\nvoid scheduler(void)\n{")
+          edit(sched, "nextTargetCycles += desiredPeriodCycles * (1 + (schedLoopRemainingCycles / -desiredPeriodCycles));",
+               "if (simLockstepActive()) nextTargetCycles = nowCycles; else nextTargetCycles += desiredPeriodCycles * (1 + (schedLoopRemainingCycles / -desiredPeriodCycles));")
+          edit(sched, "if (schedLoopRemainingCycles < schedLoopStartCycles) {",
+               "if (simLockstepActive() ? schedLoopRemainingCycles <= 0 : schedLoopRemainingCycles < schedLoopStartCycles) {")
+          # In lockstep background work costs zero virtual cycles.
+          body = sched.read_text()
+          marker = "schedLoopRemainingCycles = cmpTimeCycles(nextTargetCycles, nowCycles);"
+          assert body.count(marker) == 5
+          prefix, tail = body.split("lastTargetCycles = nextTargetCycles;")
+          assert tail.count(marker) == 2
+          sched.write_text(prefix + "lastTargetCycles = nextTargetCycles;" + tail.replace(marker, marker + "\n            if (simLockstepActive()) schedLoopRemainingCycles = desiredPeriodCycles;"))
+
+          # RF 4.6 skips fake gyro calibration with cycles still zero.
+          # Run native calibration on the injected samples instead.
+          gyro = main / "sensors/gyro.c"
+          hook = "#if defined(USE_FAKE_GYRO) && !defined(UNIT_TEST)"
+          assert gyro.read_text().count(hook) == 1
+          assert "gyroSensor->calibration.cycles > 0" in gyro.read_text()
+          edit(gyro, hook, hook + " && !defined(SIMULATOR_BUILD)")
+
+          # No flash file backend or Tune Advisor in 4.6.
+          for macro in ("USE_FLASH_FILE", "USE_FLASHFS_LOOP", "USE_FLASHFS", "USE_FLASH_TOOLS", "ENABLE_BLACKBOX_LOGGING_ON_SPIFLASH_BY_DEFAULT"):
+              edit(main / "target/SITL/target.h", "#define " + macro, "// disabled " + macro)
+          sources = root / "sitl_sources.txt"
+          sources.write_text("".join(s + "\n" for s in sources.read_text().splitlines() if (rf / s).is_file()))
+          bridge = root / "src/core/rf_bridge.cpp"
+          body = bridge.read_text()
+          i = body.index("void rf_bridge_clear_tune_advisor")
+          j = body.index("\n}", body.index("void rf_bridge_read_tune_advisor")) + 2
+          bridge.write_text(body[:i] + """void rf_bridge_clear_tune_advisor() {}
+          void rf_bridge_read_tune_advisor(SimTuneAdvisorSnapshot *out) {
+              if (out) *out = {};
+          }""" + body[j:])
+
+          # Use the simulator's host-side interrupt and debug abstractions.
+          for name in ("build/atomic.h", "drivers/nvic.h", "common/printf.c"):
+              shutil.copyfile(hw / name, main / name)
+          edit(main / "target/SITL/target.h", "#define U_ID_0", """#ifndef __unused
+          #define __unused __attribute__((unused))
+          #endif
+          #define U_ID_0""")
+          edit(main / "flight/servos.c", "IOConfigGPIOAF(io, IOCFG_AF_PP, timer[index]->alternateFunction);", "/* No physical alternate function on SITL. */")
+          edit(main / "sensors/acceleration_init.c", "accelerationRuntime.calibrationKey = (crc16_ccitt_update(0, (void *)UID_BASE, 12)", """const uint32_t uid[3] = { U_ID_0, U_ID_1, U_ID_2 };
+              accelerationRuntime.calibrationKey = (crc16_ccitt_update(0, (void *)uid, sizeof(uid))""")
+
+          shutil.copyfile(hw / "build/atomic.c", main / "build/atomic.c")
+          edit(main / "target/common_post.h", "#ifndef USE_DSHOT\n#undef USE_ESC_SENSOR", "#if !defined(SIMULATOR_BUILD) && !defined(USE_DSHOT)\n#undef USE_ESC_SENSOR")
+          edit(main / "target/common_post.h", "#undef USE_RPM_FILTER", "/* Virtual frequency sensors provide RPM. */")
+          edit(main / "sensors/gyro_init.c", "return mpuGyroReadRegister(gyroSensorDevByInstance(whichSensor), reg);", "return 0; /* virtual gyro */")
+          edit(sources, "src/main/io/flashfs.c\n", "")
+          olc = rf / "lib/main/google/olc/olc.c"
+          olc.write_text("#include <string.h>\n" + olc.read_text())
+          cli = main / "cli/cli.c"
+          cli.write_text("""#ifdef _WIN32
+          #include <string.h>
+          static const char *drc_contains(const char *s, const char *part) {
+              size_t n = strlen(part);
+              if (!n) return s;
+              for (; *s; ++s) if (!_strnicmp(s, part, n)) return s;
+              return NULL;
+          }
+          #define strcasestr drc_contains
+          #endif
+          """ + cli.read_text())
+
+          edit(main / "sensors/esc_sensor.c", "getMotorDmaOutput(currentEsc)->protocolControl.requestTelemetry = true;", "/* Virtual ESC telemetry is injected by sitl_update_esc. */")
+          PY
+      - name: Build Unix host
+        if: runner.os != 'Windows'
+        run: |
+          cmake -S drc-rf-sitl -B build -DCMAKE_BUILD_TYPE=Release -DRF_COMMIT="$RF_COMMIT" -DRF_SOURCE_DIR="$PWD/$RF_COMMIT"
+          cmake --build build --parallel 3
+      - name: Test native IPC, live RC and task rates before and after EEPROM selection, CLI version and shutdown
+        shell: python
+        run: |
+          import os, pathlib, socket, struct, subprocess, tempfile, threading
+          from contextlib import ExitStack
+          
+          win = os.name == 'nt'
+          exe = pathlib.Path("build/drc_rf_sitl" + (".exe" if win else "")).resolve()
+          with tempfile.TemporaryDirectory(dir=None if win else "/tmp") as tmp, ExitStack() as stack:
+              if win:
+                  import ctypes, msvcrt
+                  api = ctypes.WinDLL("kernel32", use_last_error=True)
+                  api.CreateNamedPipeW.restype = ctypes.c_void_p
+                  name = r'\\.\pipe\drc-check-' + str(os.getpid())
+                  handle = api.CreateNamedPipeW(name, 3, 0, 1, 65536, 65536, 0, None)
+                  if handle == ctypes.c_void_p(-1).value:
+                      raise ctypes.WinError(ctypes.get_last_error())
+              else:
+                  name = tmp + "/sitl.sock"
+                  listener = stack.enter_context(socket.socket(socket.AF_UNIX))
+                  listener.bind(name)
+                  listener.listen(1)
+                  listener.settimeout(20)
+              proc = subprocess.Popen([exe, "--pipe", name], cwd=tmp)
+              watchdog = threading.Timer(180, lambda: os._exit(124))
+              watchdog.start()
+              try:
+                  if win:
+                      if not api.ConnectNamedPipe(ctypes.c_void_p(handle), None) and ctypes.get_last_error() != 535:
+                          raise ctypes.WinError(ctypes.get_last_error())
+                      io = stack.enter_context(os.fdopen(msvcrt.open_osfhandle(handle, os.O_BINARY | os.O_RDWR), "r+b", buffering=0))
+                  else:
+                      conn = stack.enter_context(listener.accept()[0])
+                      io = stack.enter_context(conn.makefile("rwb", buffering=0))
+                  def read(n):
+                      data = b''
+                      while len(data)<n:
+                          part = io.read(n-len(data))
+                          if not part: raise EOFError("SITL stopped")
+                          data += part
+                      return data
+                  def exchange(op, data=b''):
+                      head = struct.pack('<IHH',0x54495344,1,op)
+                      packet = head + struct.pack('<I',len(data)) + data
+                      assert io.write(packet)==len(packet)
+                      assert read(8)==head
+                      n, = struct.unpack('<I',read(4))
+                      assert n < 2**21
+                      return read(n)
+                  assert exchange(1,struct.pack('<4096sBiBB',b'test.bin',1,0,1,0))==bytes(4)
+                  import re
+                  packet = struct.pack('<I17fB',500,.5,-.5,.25,.3,.4,*([-1.0]*12),1)+struct.pack('<17fBB',0,0,0,0,0,-9.80665,1,*([0]*10),0,0)
+                  for fresh in (False, True):
+                      if fresh:
+                          assert exchange(6,struct.pack('<4096sB',b'fresh.bin',1)) == b'\x01'
+                      for i in range(1000):
+                          tick = exchange(2,packet)
+                          assert len(tick)==200 and tick[-4:]==bytes(4)
+                      channels = struct.unpack_from('<5f',tick,76)
+                      print('fresh',fresh,'valid',tick[128],channels,flush=True)
+                      tasks = exchange(3,b'tasks\n')
+                      print(tasks[4:].decode(errors='replace'),flush=True)
+                      assert tasks[:4]==bytes(4) and tick[128]==1
+                      assert all(abs(a-b)<=5 for a,b in zip(channels,[1750,1250,1625,1650,1400]))
+                      for task in (b'GYRO',b'FILTER',b'PID',b'RX'):
+                          m = re.search(rb'\(\s*'+task+rb'\s*\)\s+(\d+)',tasks)
+                          assert m and 1900<=int(m[1])<=2100, task
+                      idle = struct.pack('<I17fB',500,0,0,0,0,0,*([-1.0]*12),1)+packet[73:]
+                      for i in range(59000):
+                          tick = exchange(2,idle)
+                      status = exchange(3,b'status\n')
+                      print('30s fresh',fresh,'block',tick[130:194],status[4:].decode(errors='replace'),flush=True)
+                      assert status[:4]==bytes(4) and b'arming disable flags' in status.lower()
+                      assert b'CALIB' not in tick[130:194].upper() and b'CALIB' not in status.upper().split(b'ARMING DISABLE FLAGS')[-1]
+                  response = exchange(3,b'version\n')
+                  print(response[:400],flush=True)
+                  assert response[:4]==bytes(4) and os.environ['RF_VERSION'].encode() in response
+                  assert exchange(13)==b'' and proc.wait(timeout=15)==0
+              finally:
+                  watchdog.cancel()
+                  if proc.poll() is None:
+                      proc.kill()
+                      proc.wait()
+      - uses: actions/upload-artifact@v6
+        with:
+          name: sitl-macos-arm64
+          path: build/drc_rf_sitl
+          if-no-files-found: error
+          overwrite: true
+  publish-mac:
+    concurrency: rf46-manifest
+    needs: build-mac
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: sitl-macos-arm64
+      - name: Verify architectures, stage and compare public downloads before updating catalog
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          set -euo pipefail
+          r2() { aws --endpoint-url https://b091e45df4eec569cbb078b18ea46ce9.r2.cloudflarestorage.com s3 cp "$@"; }
+          root=s3://drc-releases/firmware
+          base=https://pub-b2e897de02134599af1d2bd002d325f9.r2.dev/firmware
+          r2 "$root/manifest.json" old.json
+          cp old.json current.json
+          for target in macos-arm64; do
             file=sitl-$target/drc_rf_sitl
             file "$file"
             case "$target" in
