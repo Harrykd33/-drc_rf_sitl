@@ -1,0 +1,50 @@
+name: Publish verified Windows RF 4.6.0 repair
+on: workflow_dispatch
+permissions:
+  actions: read
+  contents: read
+jobs:
+  repair:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Retrieve the checked Windows artifact from RF46 run 6
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          run=52613444866
+          gh api "$api/runs/$run" | jq -e '.head_sha=="bebc75926946eb39439eee323f847dc95af0ab15" and .conclusion=="success"'
+          id=$(gh api "$api/runs/$run/artifacts" --jq '.artifacts[]|select(.name=="sitl-windows-x64")|.id')
+          gh api "$api/artifacts/$id/zip" > checked.zip
+          echo "3999fb7306122cbcb0283639c793df2bbdbcb4d25009eeba50cf6b3dbf768195  checked.zip" | sha256sum -c -
+          unzip -p checked.zip drc_rf_sitl-windows-x64.zip > host.zip
+          unzip -p host.zip drc_rf_sitl.exe > drc_rf_sitl_2.2.1.exe
+          test "$(unzip -p host.zip RF_COMMIT.txt | tr -d '\r')" = 118e9120260bb33f46df4f92052fb0e9fd4e9ebc
+      - name: Dry run, publish and verify
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          set -euo pipefail
+          r2() { aws --endpoint-url https://b091e45df4eec569cbb078b18ea46ce9.r2.cloudflarestorage.com s3 cp "$@"; }
+          root=s3://drc-releases/firmware
+          file=drc_rf_sitl_2.2.1.exe
+          hash=$(sha256sum "$file" | cut -d' ' -f1)
+          path=windows-x64/$hash/$file
+          url=https://pub-b2e897de02134599af1d2bd002d325f9.r2.dev/firmware/$path
+          r2 "$root/manifest.json" old.json
+          jq -e '.schema==1 and (.latest=="2.2.1" or .latest=="2.2.0") and (.platforms["windows-x64"]==null) and any(.versions[]; .version=="2.2.0" and .rf_version=="4.7.0") and ([.versions[]|select(.version=="2.2.1")]|length==1)' old.json
+          jq --arg hash "$hash" --arg url "$url" '.latest="2.2.0" | (.versions[]|select(.version=="2.2.1")) |= (.sha256=$hash | .url=$url | .rf_version="4.6.0" | .file="drc_rf_sitl_2.2.1.exe" | .rf_commit="118e9120260bb33f46df4f92052fb0e9fd4e9ebc")' old.json > new.json
+          jq '{latest,versions}' new.json
+          r2 "$file" "$root/$path" --dryrun
+          r2 new.json "$root/manifest.json" --dryrun
+          r2 "$file" "$root/$path" --cache-control 'public,max-age=31536000,immutable'
+          curl --retry 3 -fsSL "$url" | cmp "$file" -
+          r2 "$root/manifest.json" - | cmp old.json -
+          r2 new.json "$root/manifest.json" --content-type application/json --cache-control 'no-cache,max-age=60'
+          r2 "$root/manifest.json" - | cmp new.json -
