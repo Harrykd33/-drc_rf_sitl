@@ -15,7 +15,8 @@ jobs:
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY/actions"
           run=52613444866
-          gh api "$api/runs/$run" | jq -e '.head_sha=="bebc75926946eb39439eee323f847dc95af0ab15" and .conclusion=="success"'
+          gh api "$api/runs/$run" | jq -e '.head_sha=="bebc75926946eb39439eee323f847dc95af0ab15"'
+          gh api "$api/runs/$run/jobs" | jq -e 'any(.jobs[]; .id==162809322639 and .name=="build (windows-2022, windows-x64)" and .conclusion=="success")'
           id=$(gh api "$api/runs/$run/artifacts" --jq '.artifacts[]|select(.name=="sitl-windows-x64")|.id')
           gh api "$api/artifacts/$id/zip" > checked.zip
           echo "3999fb7306122cbcb0283639c793df2bbdbcb4d25009eeba50cf6b3dbf768195  checked.zip" | sha256sum -c -
