@@ -8,18 +8,18 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
-      - name: Retrieve the checked Windows artifact from RF46 run 6
+      - name: Retrieve the checked Windows artifact from RF46 calibration run
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY/actions"
-          run=52613444866
-          gh api "$api/runs/$run" | jq -e '.head_sha=="bebc75926946eb39439eee323f847dc95af0ab15"'
-          gh api "$api/runs/$run/jobs" | jq -e 'any(.jobs[]; .id==162809322639 and .name=="build (windows-2022, windows-x64)" and .conclusion=="success")'
+          run=52619467311
+          gh api "$api/runs/$run" | jq -e '.head_sha=="4a25fcaafea825f27e3fef5589443239a1b9c62f"'
+          gh api "$api/runs/$run/jobs" | jq -e 'any(.jobs[]; .id==162829986435 and .name=="build (windows-2022, windows-x64)" and .conclusion=="success")'
           id=$(gh api "$api/runs/$run/artifacts" --jq '.artifacts[]|select(.name=="sitl-windows-x64")|.id')
           gh api "$api/artifacts/$id/zip" > checked.zip
-          echo "3999fb7306122cbcb0283639c793df2bbdbcb4d25009eeba50cf6b3dbf768195  checked.zip" | sha256sum -c -
+          echo "f33971a9b7ecd1179836501e83b6a1c0980a55dc2b810e78f0c239e455677e30  checked.zip" | sha256sum -c -
           unzip -p checked.zip drc_rf_sitl-windows-x64.zip > host.zip
           unzip -p host.zip drc_rf_sitl.exe > drc_rf_sitl_2.2.1.exe
           test "$(unzip -p host.zip RF_COMMIT.txt | tr -d '\r')" = 118e9120260bb33f46df4f92052fb0e9fd4e9ebc
