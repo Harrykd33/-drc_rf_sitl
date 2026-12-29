@@ -73,6 +73,21 @@ jobs:
           for name in ("drivers/serial_tcp.c", "drivers/serial_tcp.h", "drivers/accgyro/accgyro_fake.c", "drivers/accgyro/accgyro_fake.h"):
               shutil.copyfile(hw / name, main / name)
 
+          # Backport 4.7 lockstep scheduling to the pinned 4.6 tree only.
+          sched = main / "scheduler/scheduler.c"
+          edit(sched, "void scheduler(void)\n{", "extern bool simLockstepActive(void);\nvoid scheduler(void)\n{")
+          edit(sched, "nextTargetCycles += desiredPeriodCycles * (1 + (schedLoopRemainingCycles / -desiredPeriodCycles));",
+               "if (simLockstepActive()) nextTargetCycles = nowCycles; else nextTargetCycles += desiredPeriodCycles * (1 + (schedLoopRemainingCycles / -desiredPeriodCycles));")
+          edit(sched, "if (schedLoopRemainingCycles < schedLoopStartCycles) {",
+               "if (simLockstepActive() ? schedLoopRemainingCycles <= 0 : schedLoopRemainingCycles < schedLoopStartCycles) {")
+          # In lockstep background work costs zero virtual cycles.
+          body = sched.read_text()
+          marker = "schedLoopRemainingCycles = cmpTimeCycles(nextTargetCycles, nowCycles);"
+          assert body.count(marker) == 5
+          prefix, tail = body.split("lastTargetCycles = nextTargetCycles;")
+          assert tail.count(marker) == 2
+          sched.write_text(prefix + "lastTargetCycles = nextTargetCycles;" + tail.replace(marker, marker + "\n            if (simLockstepActive()) schedLoopRemainingCycles = desiredPeriodCycles;"))
+
           # No flash file backend or Tune Advisor in 4.6.
           for macro in ("USE_FLASH_FILE", "USE_FLASHFS_LOOP", "USE_FLASHFS", "USE_FLASH_TOOLS", "ENABLE_BLACKBOX_LOGGING_ON_SPIFLASH_BY_DEFAULT"):
               edit(main / "target/SITL/target.h", "#define " + macro, "// disabled " + macro)
@@ -141,7 +156,7 @@ jobs:
         run: |
           cmake -S drc-rf-sitl -B build -DCMAKE_BUILD_TYPE=Release -DRF_COMMIT="$RF_COMMIT" -DRF_SOURCE_DIR="$PWD/$RF_COMMIT"
           cmake --build build --parallel 3
-      - name: Test native IPC, 100 ticks, CLI version and shutdown
+      - name: Test native IPC, live RC and task rates before and after EEPROM selection, CLI version and shutdown
         shell: python
         run: |
           import os, pathlib, socket, struct, subprocess, tempfile, threading
@@ -190,10 +205,24 @@ jobs:
                       n, = struct.unpack('<I',read(4))
                       assert n < 2**21
                       return read(n)
-                  assert exchange(1,struct.pack('<4096sBiBB',b'test.bin',1,0,0,0))==bytes(4)
-                  for i in range(100):
-                      tick = exchange(2,struct.pack('<I',500)+bytes(139))
-                      assert len(tick)==200 and tick[-4:]==bytes(4)
+                  assert exchange(1,struct.pack('<4096sBiBB',b'test.bin',1,0,1,0))==bytes(4)
+                  import re
+                  packet = struct.pack('<I17fB',500,.5,-.5,.25,.3,.4,*([-1.0]*12),1)+bytes(70)
+                  for fresh in (False, True):
+                      if fresh:
+                          assert exchange(6,struct.pack('<4096sB',b'fresh.bin',1)) == b'\x01'
+                      for i in range(1000):
+                          tick = exchange(2,packet)
+                          assert len(tick)==200 and tick[-4:]==bytes(4)
+                      channels = struct.unpack_from('<5f',tick,76)
+                      print('fresh',fresh,'valid',tick[128],channels,flush=True)
+                      tasks = exchange(3,b'tasks\n')
+                      print(tasks[4:].decode(errors='replace'),flush=True)
+                      assert tasks[:4]==bytes(4) and tick[128]==1
+                      assert all(abs(a-b)<=5 for a,b in zip(channels,[1750,1250,1625,1650,1400]))
+                      for task in (b'GYRO',b'FILTER',b'PID',b'RX'):
+                          m = re.search(rb'\(\s*'+task+rb'\s*\)\s+(\d+)',tasks)
+                          assert m and 1900<=int(m[1])<=2100, task
                   response = exchange(3,b'version\n')
                   print(response[:400],flush=True)
                   assert response[:4]==bytes(4) and os.environ['RF_VERSION'].encode() in response
