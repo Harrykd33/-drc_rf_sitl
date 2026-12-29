@@ -223,7 +223,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v6
         with:
-          pattern: sitl-linux-x64
+          name: sitl-linux-x64
+          path: sitl-linux-x64
       - name: Verify architectures, stage and compare public downloads before updating catalog
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -477,7 +478,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v6
         with:
-          pattern: sitl-macos-arm64
+          name: sitl-macos-arm64
+          path: sitl-macos-arm64
       - name: Verify architectures, stage and compare public downloads before updating catalog
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
