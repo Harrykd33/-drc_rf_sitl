@@ -88,6 +88,14 @@ jobs:
           assert tail.count(marker) == 2
           sched.write_text(prefix + "lastTargetCycles = nextTargetCycles;" + tail.replace(marker, marker + "\n            if (simLockstepActive()) schedLoopRemainingCycles = desiredPeriodCycles;"))
 
+          # RF 4.6 skips fake gyro calibration with cycles still zero.
+          # Run native calibration on the injected samples instead.
+          gyro = main / "sensors/gyro.c"
+          hook = "#if defined(USE_FAKE_GYRO) && !defined(UNIT_TEST)"
+          assert gyro.read_text().count(hook) == 1
+          assert "gyroSensor->calibration.cycles > 0" in gyro.read_text()
+          edit(gyro, hook, hook + " && !defined(SIMULATOR_BUILD)")
+
           # No flash file backend or Tune Advisor in 4.6.
           for macro in ("USE_FLASH_FILE", "USE_FLASHFS_LOOP", "USE_FLASHFS", "USE_FLASH_TOOLS", "ENABLE_BLACKBOX_LOGGING_ON_SPIFLASH_BY_DEFAULT"):
               edit(main / "target/SITL/target.h", "#define " + macro, "// disabled " + macro)
@@ -180,7 +188,7 @@ jobs:
                   listener.listen(1)
                   listener.settimeout(20)
               proc = subprocess.Popen([exe, "--pipe", name], cwd=tmp)
-              watchdog = threading.Timer(60, lambda: os._exit(124))
+              watchdog = threading.Timer(180, lambda: os._exit(124))
               watchdog.start()
               try:
                   if win:
@@ -207,7 +215,7 @@ jobs:
                       return read(n)
                   assert exchange(1,struct.pack('<4096sBiBB',b'test.bin',1,0,1,0))==bytes(4)
                   import re
-                  packet = struct.pack('<I17fB',500,.5,-.5,.25,.3,.4,*([-1.0]*12),1)+bytes(70)
+                  packet = struct.pack('<I17fB',500,.5,-.5,.25,.3,.4,*([-1.0]*12),1)+struct.pack('<17fBB',0,0,0,0,0,-9.80665,1,*([0]*10),0,0)
                   for fresh in (False, True):
                       if fresh:
                           assert exchange(6,struct.pack('<4096sB',b'fresh.bin',1)) == b'\x01'
@@ -223,6 +231,13 @@ jobs:
                       for task in (b'GYRO',b'FILTER',b'PID',b'RX'):
                           m = re.search(rb'\(\s*'+task+rb'\s*\)\s+(\d+)',tasks)
                           assert m and 1900<=int(m[1])<=2100, task
+                      idle = struct.pack('<I17fB',500,0,0,0,0,0,*([-1.0]*12),1)+packet[73:]
+                      for i in range(59000):
+                          tick = exchange(2,idle)
+                      status = exchange(3,b'status\n')
+                      print('30s fresh',fresh,'block',tick[130:194],status[4:].decode(errors='replace'),flush=True)
+                      assert status[:4]==bytes(4) and b'arming disable flags' in status.lower()
+                      assert b'CALIB' not in tick[130:194].upper() and b'CALIB' not in status.upper().split(b'ARMING DISABLE FLAGS')[-1]
                   response = exchange(3,b'version\n')
                   print(response[:400],flush=True)
                   assert response[:4]==bytes(4) and os.environ['RF_VERSION'].encode() in response
