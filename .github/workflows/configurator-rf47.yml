@@ -1,0 +1,140 @@
+name: Sync RF 4.7 compatible configurator
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '43 7 * * *'
+permissions:
+  contents: read
+concurrency: sync-configurator
+env:
+  APP: rotorflight
+  UPSTREAM: rotorflight/rotorflight-configurator
+  PUBLIC: https://pub-b2e897de02134599af1d2bd002d325f9.r2.dev/configurator
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      version: ${{ steps.pick.outputs.version }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$UPSTREAM/releases?per_page=100" > releases
+          python3 - <<'PY'
+          import json,os,re
+          tag="dede55c64921967e5a289d7919b631e5aa99bff2"
+          version="2.4.0-dev.dede55c"
+          for r in json.load(open("releases")):
+              if not r["draft"] and not r["prerelease"] and re.fullmatch("release/2[.]4[.][0-9]+",r["tag_name"]):
+                  tag=r["tag_name"]
+                  version=tag.split("/")[1]
+                  break
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f: print("tag="+tag,"version="+version,sep="\n",file=f)
+          PY
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]] && curl -fsSL "$PUBLIC/manifest.json" | jq -e --arg app "$APP" --arg tag "$(sed -n 's/^tag=//p' "$GITHUB_OUTPUT")" '.apps.rotorflight47.tag==$tag'; then echo 'tag=' >> "$GITHUB_OUTPUT"; fi
+  package:
+    needs: select
+    if: needs.select.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TAG: ${{ needs.select.outputs.tag }}
+      VERSION: ${{ needs.select.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: rotorflight/rotorflight-configurator
+          ref: ${{ needs.select.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+      - name: Build desktop apps from the compatible upstream snapshot
+        run: |
+          set -euo pipefail
+          npm install -g pnpm@11.25.0
+          grep -q API_VERSION_12_10 src/js/configurator.svelte.js
+          make init
+          SEMVER="$VERSION" make version
+          mkdir saved
+          for spec in win:x86_64 linux:x86_64 osx:arm64; do
+            pnpm gulp app --platform "${spec%:*}" --arch "${spec#*:}"
+            mv app/* saved/
+          done
+          mkdir -p out
+          (cd saved/win_x86_64 && zip -qr ../../out/windows-x64.zip .)
+          (cd saved/linux_x86_64 && zip -qr ../../out/linux-x64.zip .)
+          tar -C saved/osx_arm64 -czf out/macos-arm64.tar.gz rotorflight-configurator.app
+          ls -lah out/
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: desktop
+          path: out/
+          compression-level: 0
+  publish:
+    needs: [select,package]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: desktop
+      - name: Validate packages and publish by digest
+        env:
+          VERSION: ${{ needs.select.outputs.version }}
+          TAG: ${{ needs.select.outputs.tag }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          pip install -q boto3
+          python - <<'PY'
+          import subprocess,os,hashlib,json,zipfile,boto3,urllib.request,pathlib,tarfile
+          from botocore.exceptions import ClientError
+          c=boto3.client("s3",endpoint_url="https://b091e45df4eec569cbb078b18ea46ce9.r2.cloudflarestorage.com",region_name="auto")
+          bucket="drc-releases"
+          app,v,tag,base=[os.environ[x] for x in ("APP","VERSION","TAG","PUBLIC")]
+          item=dict(tag=tag,version=v,source=f"https://github.com/{os.environ['UPSTREAM']}/tree/{tag}",platforms={})
+          for target,ext in [("windows-x64","zip"),("linux-x64","zip"),("macos-arm64","tar.gz")]:
+              file=pathlib.Path(target+"."+ext)
+              assert 10000000<file.stat().st_size<300*1024**2
+              exe=app+"-configurator.app/Contents/MacOS/nwjs"
+              if ext=="zip":
+                  z=zipfile.ZipFile(file)
+                  assert z.testzip() is None and sum(i.file_size for i in z.infolist())<1024**3
+                  name=app+"-configurator"+(".exe" if target=="windows-x64" else "")
+                  exe,=[p for p in z.namelist() if p.split("/")[-1].lower()==name]
+                  assert z.read(exe).startswith(b"MZ" if target=="windows-x64" else b"\x7fELF")
+              elif ext=="tar.gz":
+                  with tarfile.open(file) as z: assert z.getmember(exe).mode & 0o111
+              else: assert file.read_bytes()[-512:-508]==b"koly"
+              digest=hashlib.sha256(file.read_bytes()).hexdigest()
+              path=f"{app}/{v}/{digest}/{file.name}"
+              print(path,exe,flush=True)
+              c.upload_file(str(file),bucket,"configurator/"+path)
+              url=base+"/"+path
+              subprocess.run(["curl","-fsSL","--retry","3",url,"-o","verified"],check=True)
+              assert hashlib.sha256(pathlib.Path("verified").read_bytes()).hexdigest()==digest
+              item["platforms"][target]=dict(url=url,exe=exe,version=v,sha256=digest,format=ext)
+          key="configurator/manifest.json"
+          for i in range(4):
+              try:
+                  obj=c.get_object(Bucket=bucket,Key=key)
+                  data=json.load(obj["Body"])
+                  guard={"IfMatch":obj["ETag"]}
+              except c.exceptions.NoSuchKey:
+                  data={"schema":1,"apps":{}}
+                  guard={"IfNoneMatch":"*"}
+              assert data["schema"]==1
+              data["apps"]["rotorflight47"]=item
+              try:
+                  c.put_object(Bucket=bucket,Key=key,Body=json.dumps(data).encode(),ContentType="application/json",CacheControl="no-cache",**guard)
+                  break
+              except ClientError as e:
+                  if e.response["ResponseMetadata"]["HTTPStatusCode"]!=412: raise
+          assert json.load(c.get_object(Bucket=bucket,Key=key)["Body"])["apps"]["rotorflight47"]==item
+          PY
