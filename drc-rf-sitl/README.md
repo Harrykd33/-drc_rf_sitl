@@ -26,7 +26,7 @@ firmware state. Each OP_TICK advances the firmware by the supplied time
 step (normally 500 microseconds). OP_SHUTDOWN or pipe disconnect ends the
 session. No Godot or JSBSim installation is needed by the child.
 
-The v1 C wire definitions are in src/core/drc_sitl_protocol.h and
+The v5 C wire definitions are in src/core/drc_sitl_protocol.h and
 src/core/sim_types.hpp. Keep both copies synchronized with the host. Bump
 the protocol version for incompatible changes. CLI requests contain raw
 command bytes. Responses start with a signed status followed by text.

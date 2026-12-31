@@ -65,7 +65,7 @@ jobs:
                       conn.settimeout(20)
                       def exchange(op, body, size):
                           def header(n):
-                              return struct.pack("<IHHI", 0x54495344, 1, op, n)
+                              return struct.pack("<IHHI", 0x54495344, 5, op, n)
                           conn.sendall(header(len(body)) + body)
                           if reply.read(12) != header(size):
                               raise RuntimeError("Invalid header for opcode " + str(op))
@@ -76,7 +76,7 @@ jobs:
                       init = struct.pack("<4096sBiBB", b"test.bin", 1, 0, 0, 0)
                       if exchange(1, init, 4) != bytes(4):
                           raise RuntimeError("Firmware initialization failed")
-                      exchange(2, struct.pack("<I", 500) + bytes(139), 200)
+                      exchange(2, struct.pack("<I", 500) + bytes(171), 224)
                       exchange(13, b"", 0)
                   if proc.wait(timeout=15):
                       raise RuntimeError("Shutdown failed")

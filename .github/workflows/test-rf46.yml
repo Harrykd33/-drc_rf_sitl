@@ -206,7 +206,7 @@ jobs:
                           data += part
                       return data
                   def exchange(op, data=b''):
-                      head = struct.pack('<IHH',0x54495344,1,op)
+                      head = struct.pack('<IHH',0x54495344,5,op)
                       packet = head + struct.pack('<I',len(data)) + data
                       assert io.write(packet)==len(packet)
                       assert read(8)==head
@@ -215,18 +215,18 @@ jobs:
                       return read(n)
                   assert exchange(1,struct.pack('<4096sBiBB',b'test.bin',1,0,1,0))==bytes(4)
                   import re
-                  packet = struct.pack('<I17fB',500,.5,-.5,.25,.3,.4,*([-1.0]*12),1)+struct.pack('<17fBB',0,0,0,0,0,-9.80665,1,*([0]*10),0,0)
+                  packet = struct.pack('<I17fB',500,.5,-.5,.25,.3,.4,*([-1.0]*12),1)+struct.pack('<17f32xBB',0,0,0,0,0,-9.80665,1,*([0]*10),0,0)
                   for fresh in (False, True):
                       if fresh:
                           assert exchange(6,struct.pack('<4096sB',b'fresh.bin',1)) == b'\x01'
                       for i in range(1000):
                           tick = exchange(2,packet)
-                          assert len(tick)==200 and tick[-4:]==bytes(4)
-                      channels = struct.unpack_from('<5f',tick,76)
-                      print('fresh',fresh,'valid',tick[128],channels,flush=True)
+                          assert len(tick)==224 and tick[-4:]==bytes(4)
+                      channels = struct.unpack_from('<5f',tick,100)
+                      print('fresh',fresh,'valid',tick[152],channels,flush=True)
                       tasks = exchange(3,b'tasks\n')
                       print(tasks[4:].decode(errors='replace'),flush=True)
-                      assert tasks[:4]==bytes(4) and tick[128]==1
+                      assert tasks[:4]==bytes(4) and tick[152]==1
                       assert all(abs(a-b)<=5 for a,b in zip(channels,[1750,1250,1625,1650,1400]))
                       for task in (b'GYRO',b'FILTER',b'PID',b'RX'):
                           m = re.search(rb'\(\s*'+task+rb'\s*\)\s+(\d+)',tasks)
@@ -235,9 +235,9 @@ jobs:
                       for i in range(59000):
                           tick = exchange(2,idle)
                       status = exchange(3,b'status\n')
-                      print('30s fresh',fresh,'block',tick[130:194],status[4:].decode(errors='replace'),flush=True)
+                      print('30s fresh',fresh,'block',tick[154:218],status[4:].decode(errors='replace'),flush=True)
                       assert status[:4]==bytes(4) and b'arming disable flags' in status.lower()
-                      assert b'CALIB' not in tick[130:194].upper() and b'CALIB' not in status.upper().split(b'ARMING DISABLE FLAGS')[-1]
+                      assert b'CALIB' not in tick[154:218].upper() and b'CALIB' not in status.upper().split(b'ARMING DISABLE FLAGS')[-1]
                   response = exchange(3,b'version\n')
                   print(response[:400],flush=True)
                   assert response[:4]==bytes(4) and os.environ['RF_VERSION'].encode() in response

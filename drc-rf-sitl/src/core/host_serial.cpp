@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -22,6 +24,8 @@
 #endif
 
 extern "C" void sitl_frsky_input(uint8_t*, int);
+
+extern "C" bool sitl_frsky_receiver();
 
 namespace {
 bool com_name(const std::string& name) {
@@ -52,7 +56,7 @@ struct SerialDevice {
         config.fBinary = true;
         config.fParity = config.fOutxCtsFlow = config.fOutxDsrFlow = false;
         config.fOutX = config.fInX = config.fDsrSensitivity = config.fAbortOnError = false;
-        config.fDtrControl = DTR_CONTROL_DISABLE;
+        config.fDtrControl = DTR_CONTROL_ENABLE;
         config.fRtsControl = RTS_CONTROL_DISABLE;
         COMMTIMEOUTS timeout{};
         timeout.ReadIntervalTimeout = MAXDWORD; // Return only the bytes already buffered.
@@ -165,9 +169,153 @@ SerialDevice device;
 std::atomic<bool> connected{};
 std::string status = "Disconnected";
 unsigned generation{}; // Protected by device_mutex.
-unsigned rx_generation{}; // The remaining fields belong to the SITL worker.
+// Reset worker-owned buffers together under device_mutex on the first RX
+// of each generation. TX never publishes bytes from an older generation.
+unsigned rx_generation{};
+std::string port_name;
 std::array<uint8_t, 4096> tx{};
 size_t tx_size{};
+
+using Frame = std::array<uint8_t, 8>;
+
+int64_t now_us() {
+    using namespace std::chrono;
+    return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+uint8_t phys_byte(uint8_t id) {
+    auto parity = [id](unsigned mask) { return std::popcount(id & mask) & 1; };
+    return id | (parity(0x07) << 5) | (parity(0x1c) << 6) | (parity(0x15) << 7);
+}
+
+bool valid_checksum(const Frame& frame) {
+    unsigned sum = 0;
+    for (int i = 0; i < 7; ++i) {
+        sum += frame[i];
+        sum = (sum & 255) + (sum >> 8);
+    }
+    return frame[7] == 255 - sum;
+}
+
+struct Decoder {
+    Frame frame{};
+    unsigned used{};
+    bool escaped{};
+
+    bool push(uint8_t byte) {
+        if (byte == 0x7d) {
+            escaped = true;
+            return false;
+        }
+        if (escaped) {
+            byte ^= 0x20;
+            escaped = false;
+        }
+        frame[used++] = byte;
+        if (used < frame.size()) return false;
+        used = 0;
+        return true;
+    }
+};
+
+size_t encode(uint8_t* dest, uint8_t address, const Frame& frame) {
+    size_t n = 0;
+    dest[n++] = 0x7e;
+    dest[n++] = address;
+    for (auto byte : frame) {
+        if (byte == 0x7e || byte == 0x7d) {
+            dest[n++] = 0x7d;
+            byte ^= 0x20;
+        }
+        dest[n++] = byte;
+    }
+    return n;
+}
+
+struct XsrDongleBridge {
+    bool xsr_mode{}, tx_allowed{}, timed_out{};
+    int64_t last_status_us{}, next_poll_us{}, poll_interval_us{}, last_send_us{};
+    enum class State { idle, address, payload } state{};
+    uint8_t phys{};
+    Decoder rx{}, rf_tx{};
+
+    void update_status(int64_t now) {
+        xsr_mode = true;
+        timed_out = false;
+        last_status_us = now;
+        const auto flags = rx.frame[4];
+        const auto link = flags & 15;
+        const bool linked = link == 2 || link == 4;
+        const bool access = (flags & 0x30) == 0;
+        poll_interval_us = access ? 18500 : 27500;
+        tx_allowed = linked && !(flags & 0xc0);
+        status = port_name + " \u00b7 XSR-SIM " + (access ? "ACCESS" : "D16") + " \u00b7 ";
+        if (flags & 0x80) status += "Telemetry OFF";
+        else if (flags & 0x40) status += "Failsafe";
+        else if (!linked) status += "Searching";
+        else status += "Linked (" + std::to_string(static_cast<int8_t>(rx.frame[5])) + " dBm)";
+    }
+
+    bool receive(uint8_t byte, int64_t now) {
+        if (byte == 0x7e) {
+            state = State::address;
+            rx = {};
+        } else if (state == State::address) {
+            phys = byte & 31;
+            state = phys <= 27 && phys_byte(phys) == byte ? State::payload : State::idle;
+        } else if (state == State::payload && rx.push(byte)) {
+            state = State::idle;
+            const auto& f = rx.frame;
+            if (!valid_checksum(f)) return false;
+            if (phys == 0x18 && f[0] == 0x10 && f[1] == 0xf0 && f[2] == 0x51) {
+                update_status(now);
+            } else if (xsr_mode && phys != 0x18 && phys != 0x1a && (f[0] == 0x30 || f[0] == 0x31)) {
+                uint8_t request[18];
+                const auto size = encode(request, 0x0d, f);
+                sitl_frsky_input(request, static_cast<int>(size));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void pump(uint8_t* data, int count, int64_t now) {
+        bool msp = false;
+        for (int i = 0; i < count; ++i) {
+            msp |= receive(data[i], now);
+        }
+        if (!xsr_mode) {
+            if (count) sitl_frsky_input(data, count);
+            return;
+        }
+        if (!timed_out && now - last_status_us > 500000) {
+            timed_out = true;
+            status = port_name + " \u00b7 XSR-SIM timeout";
+            tx_allowed = false;
+        }
+        // 27.5 ms alone permits 37 D16 sends in one second. Enforce the
+        // 36 Hz cap even when a worker tick lands exactly on the deadline.
+        const bool budget = !last_send_us || now - last_send_us >=
+            (poll_interval_us == 27500 ? 27778 : 18500);
+        if (tx_allowed && !msp && budget && now >= next_poll_us) {
+            uint8_t poll[] = {0x7e, 0x1b};
+            sitl_frsky_input(poll, 2);
+            next_poll_us = now + 2000;
+        }
+    }
+
+    void output(uint8_t byte) {
+        if (!rf_tx.push(byte)) return;
+        const auto& f = rf_tx.frame;
+        if (!tx_allowed || !valid_checksum(f) || (f[0] != 0x10 && f[0] != 0x32)) return;
+        if ((f[0] == 0x10 && tx_size > 512) || tx.size() - tx_size < 18) return;
+        tx_size += encode(tx.data() + tx_size, 0x1b, f);
+        last_send_us = now_us();
+        next_poll_us = last_send_us + poll_interval_us;
+    }
+};
+
+XsrDongleBridge bridge;
 
 void connection_lost() {
     connected.store(false, std::memory_order_release);
@@ -207,6 +355,7 @@ bool connect_host_serial(const std::string& port, unsigned baud) {
         status = "Could not open " + port + " at " + std::to_string(baud) + " baud";
         return false;
     }
+    port_name = port;
     status = port + " at " + std::to_string(baud) + " baud";
     connected.store(true, std::memory_order_release);
     return true;
@@ -230,7 +379,9 @@ extern "C" bool sitl_host_serial_active() {
 }
 
 extern "C" void sitl_host_serial_output(uint8_t byte) {
-    if (sitl_host_serial_active() && tx_size < tx.size()) tx[tx_size++] = byte;
+    if (!sitl_host_serial_active()) return;
+    if (bridge.xsr_mode && !sitl_frsky_receiver()) bridge.output(byte);
+    else if (tx_size < tx.size()) tx[tx_size++] = byte;
 }
 
 void pump_host_serial_rx() {
@@ -239,20 +390,30 @@ void pump_host_serial_rx() {
     if (!lock || !sitl_host_serial_active()) return;
     if (rx_generation != generation) {
         rx_generation = generation;
+        bridge = {};
         tx_size = 0;
     }
     const int count = device.read();
     if (count < 0) connection_lost();
-    if (count > 0) sitl_frsky_input(device.rx.data(), count);
+    else if (!sitl_frsky_receiver()) bridge.pump(device.rx.data(), count, now_us());
+    else if (count > 0) sitl_frsky_input(device.rx.data(), count);
 }
 
 void pump_host_serial_tx() {
     if (!sitl_host_serial_active()) return;
     const std::unique_lock lock(device_mutex, std::try_to_lock);
     if (!lock || !sitl_host_serial_active() || rx_generation != generation) return;
-    const int count = device.write(tx.data(), tx_size);
+    // Discard queued telemetry on mute. A pending overlapped write owns
+    // its own copy, so reap it before releasing its prefix of the queue.
+    const bool muted = bridge.xsr_mode && !bridge.tx_allowed && !sitl_frsky_receiver();
+    const int count = device.write(tx.data(), muted ? 0 : tx_size);
     if (count < 0) connection_lost();
-    if (count > 0) {
+    if (muted) {
+#ifdef _WIN32
+        if (device.write_pending) return;
+#endif
+        tx_size = 0;
+    } else if (count > 0) {
         tx_size -= count;
         std::memmove(tx.data(), tx.data() + count, tx_size);
     }

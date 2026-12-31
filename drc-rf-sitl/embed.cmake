@@ -39,12 +39,79 @@ function(embed path)
     string(REPLACE "    const unsigned port = BASE_PORT + simInstancePortOffset() + id + 1;" "    const unsigned port = BASE_PORT + simInstancePortOffset() + (id == SERIAL_PORT_COUNT && sitl_frsky_receiver() ? 3 : id + 1);" body "${body}")
     string(REPLACE "    tcpDataOut(s);\n}" "    if (s->id == SERIAL_PORT_COUNT) sitl_host_serial_output(ch);\n    tcpDataOut(s);\n}" body "${body}")
     set(body "${body}\nvoid sitl_frsky_input(uint8_t *data, int size) {\n    if (tcpPortInitialized[SERIAL_PORT_COUNT]) tcpDataIn(&tcpSerialPorts[SERIAL_PORT_COUNT], data, size);\n}\nbool sitl_frsky_input_waiting(void) {\n    return tcpPortInitialized[SERIAL_PORT_COUNT] && tcpTotalRxBytesWaiting(&tcpSerialPorts[SERIAL_PORT_COUNT].port);\n}\n")
+    string(APPEND body [=[
+void sitl_disconnect_msp_clients(void)
+{
+    simDyadLock();
+    // Leave the listeners and the extra FrSky UART at SERIAL_PORT_COUNT intact.
+    for (int id = 0; id < SERIAL_PORT_COUNT; ++id) {
+        tcpPort_t *s = &tcpSerialPorts[id];
+        if (tcpPortInitialized[id] && s->conn) dyad_end(s->conn);
+    }
+    simDyadUnlock();
+}
+]=])
+  elseif(name STREQUAL "smartport.c")
+    # ScheduleInit retains active flags, and sensor initialization mutates intervals.
+    set(hook "static void INIT_CODE initSmartPortSensors(void)\n{")
+    string(FIND "${body}" "${hook}" offset)
+    if(offset EQUAL -1)
+      message(FATAL_ERROR "Rotorflight SmartPort initialization hook changed")
+    endif()
+    set(reset_table [=[
+    static telemetrySensor_t defaults[ARRAYLEN(smartportTelemetrySensors)];
+    static bool saved;
+    if (!saved) {
+        memcpy(defaults, smartportTelemetrySensors, sizeof(defaults));
+        saved = true;
+    } else {
+        memcpy(smartportTelemetrySensors, defaults, sizeof(defaults));
+    }
+]=])
+    string(REPLACE "${hook}" "${hook}\n${reset_table}" body "${body}")
+    string(APPEND body [=[
+void sitl_refresh_smartport_sensors(void)
+{
+#ifdef USE_TELEMETRY_SMARTPORT
+    if (telemetryState != TELEMETRY_STATE_UNINITIALIZED) initSmartPortSensors();
+#endif
+}
+]=])
+  elseif(name STREQUAL "position.c")
+    set(position_hook "void positionUpdate(void)\n{")
+    string(FIND "${body}" "${position_hook}" position_offset)
+    if(position_offset EQUAL -1)
+      message(FATAL_ERROR "Rotorflight positionUpdate hook changed")
+    endif()
+    string(REPLACE "${position_hook}" "static bool sitlAltActive;
+void sitl_set_altitude(float alt_m, float vario_m_s)
+{
+    sitlAltActive = true;
+    alt.altitude = alt_m;
+    alt.variometer = vario_m_s;
+}
+
+${position_hook}
+    if (sitlAltActive) return;" body "${body}")
   elseif(name STREQUAL "adc_fake.c")
     # platform.h has already included the generated SITL target header.
     string(REPLACE "#include \"target/SITL/target.h\"" "" body "${body}")
   elseif(name STREQUAL "serial.c")
     string(REPLACE "const serialPortConfig_t *findSerialPortConfig(serialPortFunction_e function)\n{" "const serialPortConfig_t *findSerialPortConfig(serialPortFunction_e function)\n{\n    extern const serialPortConfig_t *sitl_frsky_config(serialPortFunction_e);\n    const serialPortConfig_t *frsky = sitl_frsky_config(function);\n    if (frsky) return frsky;" body "${body}")
     string(REPLACE "    if (!serialPortUsage || serialPortUsage->function != FUNCTION_NONE) {" "    extern const serialPortConfig_t *sitl_frsky_config(serialPortFunction_e);\n    if (identifier == SERIAL_PORT_USART1 && sitl_frsky_config(function)) {\n        serialPort_t *frsky = serTcpOpen(SERIAL_PORT_COUNT, rxCallback, rxCallbackData, baudRate, mode, options);\n        if (frsky) frsky->identifier = identifier;\n        return frsky;\n    }\n    if (!serialPortUsage || serialPortUsage->function != FUNCTION_NONE) {" body "${body}")
+  elseif(name STREQUAL "motors.c")
+    string(APPEND body "\n#include \"sitl_motors.inc\"\n")
+  elseif(name STREQUAL "battery.c")
+    # The virtual ESC is active even when the EEPROM disables physical ESC UARTs.
+    string(REPLACE "featureIsEnabled(FEATURE_ESC_SENSOR)" "(featureIsEnabled(FEATURE_ESC_SENSOR) || isEscSensorActive())" body "${body}")
+    set(presence "if (getBatteryProfileCellCount() != 0)")
+    string(FIND "${body}" "${presence}" pos)
+    if(pos EQUAL -1)
+      message(FATAL_ERROR "Rotorflight battery presence hook changed")
+    endif()
+    string(REPLACE "${presence}" "if (sitlPackCells) batteryCellCount = sitlPackCells; else ${presence}" body "${body}")
+    string(REPLACE "static uint8_t batteryCellCount;" "#include \"sensors/esc_sensor.h\"\nstatic uint8_t sitlPackCells;\nstatic uint8_t batteryCellCount;" body "${body}")
+    string(APPEND body "\n#include \"sitl_battery.inc\"\n")
   elseif(name STREQUAL "esc_sensor.c")
     string(REPLACE "#include \"esc_sensor.h\"" "#include \"sensors/esc_sensor.h\"" body "${body}")
     string(REPLACE "bool isEscSensorActive(void)\n{" "#include \"sitl_esc.inc\"\nbool isEscSensorActive(void)\n{\n    if (sitlEsc) return true;" body "${body}")
@@ -102,13 +169,23 @@ function(embed path)
   set(generated ${generated} "${CMAKE_CURRENT_BINARY_DIR}/${name}" PARENT_SCOPE)
 endfunction()
 embed("${board}/target.c")
+list(REMOVE_ITEM sources "${main}/flight/position.c")
+embed("${main}/flight/position.c")
 list(REMOVE_ITEM sources "${board}/adc_fake.c")
 embed("${board}/adc_fake.c")
 embed("${main}/drivers/serial_tcp.c")
+list(REMOVE_ITEM sources "${main}/telemetry/smartport.c")
+embed("${main}/telemetry/smartport.c")
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/smartport.c" PROPERTIES INCLUDE_DIRECTORIES "${main}/telemetry")
 embed("${main}/drivers/accgyro/accgyro_fake.c")
 list(REMOVE_ITEM sources "${main}/io/serial.c" "${main}/sensors/esc_sensor.c")
 embed("${main}/io/serial.c")
 embed("${main}/sensors/esc_sensor.c")
+list(REMOVE_ITEM sources "${main}/flight/motors.c" "${main}/sensors/battery.c")
+embed("${main}/flight/motors.c")
+embed("${main}/sensors/battery.c")
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/motors.c" PROPERTIES INCLUDE_DIRECTORIES "${main}/flight")
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/battery.c" PROPERTIES INCLUDE_DIRECTORIES "${main}/sensors")
 
 list(REMOVE_ITEM sources "${main}/pg/pid.c")
 embed("${main}/pg/pid.c")

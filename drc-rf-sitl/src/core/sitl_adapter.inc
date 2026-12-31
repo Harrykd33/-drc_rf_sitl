@@ -13,6 +13,8 @@
 #include "flight/servos.h"
 #include "pg/governor.h"
 #include "pg/telemetry.h"
+#include "pg/battery.h"
+#include "sensors/battery.h"
 #include "telemetry/sensors.h"
 #include "telemetry/smartport.h"
 #include "sensors/acceleration.h"
@@ -56,6 +58,7 @@ bool sitl_single_switch_ready(void) {
            rcInput[5] >= 1500 && IS_RC_MODE_ACTIVE(BOXARM);
 }
 
+extern void sitl_set_altitude(float alt_m, float vario_m_s);
 extern void sitl_enable_esc(void);
 extern void sitl_update_esc(const SimImuState *, const double *);
 extern bool sitl_frsky_input_waiting(void);
@@ -77,21 +80,53 @@ void sitl_set_arming_inhibited(bool value) { arming_inhibited = value; }
 
 void sitl_enable_test_profile(void) { test_profile = true; }
 
+// Preserve user-selected slots and their intervals, including on older EEPROMs.
+static void ensure_telemetry_sensors(const uint16_t *sensors, unsigned count)
+{
+    uint16_t *slots = telemetryConfigMutable()->telemetry_sensors;
+    for (unsigned sensor = 0; sensor < count; ++sensor) {
+        int freeSlot = -1;
+        unsigned i = 0;
+        for (; i < TELEM_SENSOR_SLOT_COUNT && slots[i] != sensors[sensor]; ++i) {
+            if (slots[i] == TELEM_NONE && freeSlot < 0) freeSlot = i;
+        }
+        if (i == TELEM_SENSOR_SLOT_COUNT && freeSlot >= 0) slots[freeSlot] = sensors[sensor];
+    }
+}
+
 void sitl_apply_test_profile(void)
 {
     if (factory_defaults) {
         featureConfigSet(FEATURE_TELEMETRY | FEATURE_ESC_SENSOR);
-        const uint16_t escSensors[] = {TELEM_ESC1_VOLTAGE, TELEM_ESC1_CURRENT, TELEM_ESC1_CAPACITY,
-                                      TELEM_ESC1_ERPM, TELEM_ESC1_TEMP1, TELEM_ESC1_BEC_VOLTAGE};
-        uint16_t *slots = telemetryConfigMutable()->telemetry_sensors;
-        for (unsigned sensor = 0; sensor < ARRAYLEN(escSensors); ++sensor) {
-            int freeSlot = -1;
-            unsigned i = 0;
-            for (; i < TELEM_SENSOR_SLOT_COUNT && slots[i] != escSensors[sensor]; ++i)
-                if (slots[i] == TELEM_NONE && freeSlot < 0) freeSlot = i;
-            if (i == TELEM_SENSOR_SLOT_COUNT && freeSlot >= 0) slots[freeSlot] = escSensors[sensor];
+        if (!batteryConfig()->batteryCapacity[0]) {
+            batteryConfigMutable()->smartfuel_mode = SMARTFUEL_MODE_COMBINED;
         }
+        const uint16_t defaultSensors[] = {
+            TELEM_ESC1_VOLTAGE, TELEM_ESC1_CURRENT, TELEM_ESC1_CAPACITY,
+            TELEM_ESC1_ERPM, TELEM_ESC2_ERPM, TELEM_ESC1_TEMP1, TELEM_ESC1_BEC_VOLTAGE,
+            TELEM_ESC_TEMP, TELEM_MCU_TEMP, TELEM_MODEL_ID, TELEM_ALTITUDE,
+            TELEM_VARIOMETER, TELEM_BEC_VOLTAGE, TELEM_BATTERY_CHARGE_LEVEL,
+            TELEM_ESC1_POWER, TELEM_ESC1_THROTTLE, TELEM_ESC1_TEMP2,
+            TELEM_ESC1_BEC_CURRENT, TELEM_ESC1_STATUS, TELEM_BATTERY_CELL_VOLTAGE
+        };
+        ensure_telemetry_sensors(defaultSensors, ARRAYLEN(defaultSensors));
     }
+
+    const uint16_t coreSimSensors[] = {
+        TELEM_BATTERY_VOLTAGE, TELEM_BATTERY_CURRENT, TELEM_BATTERY_CONSUMPTION,
+        TELEM_BATTERY_CHARGE_LEVEL, TELEM_BATTERY_CELL_VOLTAGE,
+        TELEM_THROTTLE_CONTROL, TELEM_ESC1_THROTTLE, TELEM_ESC1_POWER,
+        TELEM_ESC1_TEMP1, TELEM_ESC1_TEMP2, TELEM_ESC_TEMP, TELEM_MCU_TEMP,
+        TELEM_BEC_VOLTAGE, TELEM_ESC1_BEC_VOLTAGE, TELEM_ESC1_BEC_CURRENT,
+        TELEM_HEADSPEED, TELEM_ALTITUDE, TELEM_VARIOMETER,
+        TELEM_MODEL_ID, TELEM_FLIGHT_MODE, TELEM_ARMING_FLAGS,
+        TELEM_ARMING_DISABLE_FLAGS, TELEM_RESCUE_STATE, TELEM_GOVERNOR_STATE,
+        TELEM_PID_PROFILE, TELEM_RATES_PROFILE, TELEM_BATTERY_PROFILE,
+        TELEM_ADJFUNC, TELEM_SYSTEM_STATUS, TELEM_SYSTEM_CONFIG
+    };
+    ensure_telemetry_sensors(coreSimSensors, ARRAYLEN(coreSimSensors));
+    if (frsky_mode == 0) featureConfigSet(FEATURE_TELEMETRY);
+
     if (!motorConfig()->motorPoleCount[0]) motorConfigMutable()->motorPoleCount[0] = 2;
     featureConfigClear(FEATURE_RX_PPM | FEATURE_RX_PARALLEL_PWM | FEATURE_RX_MSP | FEATURE_RX_SPI | FEATURE_RX_SERIAL);
     if (frsky_mode != 0) {
@@ -226,6 +261,8 @@ int sitl_start(const char *path, bool embedded, int receiver_mode)
     arming_inhibited = false;
     __atomic_store_n(&workerRunning, true, __ATOMIC_RELEASE);
     init();
+    // This task also detects pack presence when beeper/OSD alerts are off.
+    setTaskEnabled(TASK_BATTERY_ALERTS, true);
     // init() saved generic defaults before the simulator's factory hook.
     if (factory_defaults && managed_usb) writeEEPROM();
     factory_defaults = false;
@@ -237,6 +274,9 @@ int sitl_start(const char *path, bool embedded, int receiver_mode)
 
 int sitl_stop_reason(void) { return bridgeResetRequested; }
 
+void sitl_refresh_smartport_sensors(void);
+void sitl_disconnect_msp_clients(void);
+
 static void refresh_loaded_config(void)
 {
     sitl_apply_test_profile();
@@ -245,6 +285,8 @@ static void refresh_loaded_config(void)
         if (have_virtual_acc_trim) accelerometerConfigMutable()->accZero = virtual_acc_trim;
         else accStartCalibration();
     }
+    analyzeModeActivationConditions();
+    batteryInit();
     mixerInit();
     motorInit();
     servoInit();
@@ -257,6 +299,8 @@ static void refresh_loaded_config(void)
     // as fc/init.c after every package switch. ARM still gates motor output.
     motorPostInit();
     motorEnable();
+    legacySensorInit();
+    sitl_refresh_smartport_sensors();
     install_rx_hooks();
 }
 
@@ -339,6 +383,7 @@ bool sitl_soft_reboot(void)
     char path[sizeof bridgePath];
     strcpy(path, bridgePath);
     if (!sitl_select_eeprom(path, false)) return false;
+    sitl_disconnect_msp_clients();
     sitl_clear_reboot_required();
     waiting_for_msp = true;
     return true;
@@ -354,6 +399,10 @@ void sitl_read_receiver(float *out, bool *valid, bool *armed, char *block)
     for (int i = 0; i < 13; ++i)
         out[i] = (i < rxRuntimeState.channelCount) ? rcInput[i] : 1000;
 }
+
+float sitl_sync_motors(void);
+void sitl_sync_battery(void);
+void sitl_sync_pack_cells(int cells, float voltage);
 
 void sitl_tick(uint32_t dt, const float *rc, bool rc_valid, const SimImuState *imu, SimActuatorOut *out)
 {
@@ -381,12 +430,21 @@ void sitl_tick(uint32_t dt, const float *rc, bool rc_valid, const SimImuState *i
         constrain(g[1]*scale,-32767,32767), constrain((managed_usb ? -g[2] : g[2])*scale,-32767,32767));
     if (fakeAccDev) fakeAccSet(fakeAccDev, constrain(-a[0]*ACC_SCALE,-32767,32767),
         constrain(-a[1]*ACC_SCALE,-32767,32767), constrain(-a[2]*ACC_SCALE,-32767,32767));
-    fdm_packet packet = {.vbat = imu->esc_voltage_v, .ibat = imu->esc_current_a,
-        .vbec = imu->bec_voltage_v};
+    sitl_set_altitude(imu->altitude_m, imu->vario_m_s);
+    const float mcu_temp_c = 28.0f + fmaxf(0.0f, (imu->esc_temp_c - 25.0f) * 0.35f);
+    fdm_packet packet = {
+        .vbat = imu->esc_voltage_v, .ibat = imu->esc_current_a,
+        .vbec = imu->bec_voltage_v, .vbus = 5.0f,
+        .mcu_vref = 3.3f, .mcu_temp = mcu_temp_c
+    };
+    sitl_sync_battery();
+    sitl_sync_pack_cells(imu->pack_cells, imu->esc_voltage_v);
+    const float tailRatio = sitl_sync_motors();
     const float ratios[] = {getMainGearRatio(), getTailGearRatio()};
     const float rpm[] = {imu->main_rpm, imu->tail_rpm};
     for (int i = 0; i < 2; ++i)
         if (ratios[i] > 0) packet.motor_erpm[i] = rpm[i] * MAX(1, motorConfig()->motorPoleCount[i]/2) / ratios[i];
+    // PACK includes the MCU and rail fields as well as battery voltage/current.
     updateFdmTail(&packet, FDM_PACKET_SIZE_PACK);
     sitl_update_esc(imu, packet.motor_erpm);
     // A physical S.Port poll needs a prompt turn-around, independent of the
@@ -441,6 +499,13 @@ void sitl_tick(uint32_t dt, const float *rc, bool rc_valid, const SimImuState *i
     getGovernorLogData(&governorLog);
     out->pid_profile = getCurrentPidProfileIndex()+1;
     out->rate_profile = getCurrentControlRateProfileIndex()+1;
+    const uint8_t batProfile = batteryConfig()->batteryProfile;
+    out->battery_cell_count = batteryConfig()->batteryCellCount[batProfile];
+    out->battery_capacity_mah = batteryConfig()->batteryCapacity[batProfile];
+    out->main_gear_ratio = getMainGearRatio();
+    out->tail_gear_ratio = tailRatio;
+    out->main_motor_poles = motorConfig()->motorPoleCount[0];
+    out->tail_motor_poles = motorConfig()->motorPoleCount[1];
     out->gov_request_rpm = governorConfig()->gov_mode >= GOV_MODE_ELECTRIC ? governorLog.requestHS : 0;
     out->gov_setpoint_rpm = governorConfig()->gov_mode >= GOV_MODE_ELECTRIC ? governorLog.targetHS : 0;
     out->gov_load_ff = 0;

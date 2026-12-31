@@ -52,6 +52,10 @@ typedef struct SimImuState {
     float main_rpm, tail_rpm;
     float esc_voltage_v, esc_current_a, esc_mah, esc_temp_c;
     float bec_voltage_v;
+    float altitude_m, vario_m_s; // AGL and climb rate, positive up
+    float esc_pwm_pct, esc_throttle_pct, motor_temp_c, bec_current_a;
+    uint32_t esc_status;
+    int32_t pack_cells; // Effective simulated pack, independent of the saved RF profile.
 } SimImuState;
 
 typedef struct SimActuatorOut {
@@ -62,6 +66,9 @@ typedef struct SimActuatorOut {
     float esc_throttle; // normalized
     float tail_mid_us, tail_rate_hz, tail_speed_rpm;
     int pid_profile, rate_profile; // one-based Rotorflight selections
+    int battery_cell_count, battery_capacity_mah; // zero inherits model values
+    float main_gear_ratio, tail_gear_ratio; // pinion/main and tail/head, unity inherits model
+    int main_motor_poles, tail_motor_poles; // 0 or 2 inherits model
 } SimActuatorOut;
 
 typedef enum SimDamageFlags {
@@ -118,4 +125,6 @@ typedef struct SimTelemetrySnapshot {
     uint32_t damage_flags;
     uint64_t crash_time_us;
     SimImpactMotion impact;
+    bool package_model;
+    double cg_height_agl_m;
 } SimTelemetrySnapshot;
