@@ -50,40 +50,7 @@ jobs:
           cmake --build build --parallel 3
       - name: Exercise Unix socket, firmware startup, tick and shutdown
         if: runner.os != 'Windows'
-        shell: python
-        run: |
-          import socket, struct, subprocess, tempfile, pathlib
-          binary = pathlib.Path("build/drc_rf_sitl").resolve()
-          with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as listener:
-              path = tmp + "/sitl.sock"
-              listener.bind(path)
-              listener.listen(1)
-              listener.settimeout(15)
-              proc = subprocess.Popen([binary, "--pipe", path], cwd=tmp)
-              try:
-                  with listener.accept()[0] as conn, conn.makefile("rb") as reply:
-                      conn.settimeout(20)
-                      def exchange(op, body, size):
-                          def header(n):
-                              return struct.pack("<IHHI", 0x54495344, 5, op, n)
-                          conn.sendall(header(len(body)) + body)
-                          if reply.read(12) != header(size):
-                              raise RuntimeError("Invalid header for opcode " + str(op))
-                          result = reply.read(size)
-                          if len(result) != size:
-                              raise RuntimeError("Short reply")
-                          return result
-                      init = struct.pack("<4096sBiBB", b"test.bin", 1, 0, 0, 0)
-                      if exchange(1, init, 4) != bytes(4):
-                          raise RuntimeError("Firmware initialization failed")
-                      exchange(2, struct.pack("<I", 500) + bytes(171), 224)
-                      exchange(13, b"", 0)
-                  if proc.wait(timeout=15):
-                      raise RuntimeError("Shutdown failed")
-              finally:
-                  if proc.poll() is None:
-                      proc.kill()
-                      proc.wait()
+        run: python3 drc-rf-sitl/src/tests/socket_smoke.py build/drc_rf_sitl
       - name: Package standalone host
         shell: bash
         run: |
